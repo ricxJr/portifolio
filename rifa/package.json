@@ -1,0 +1,8 @@
+{
+  "name": "rifa",
+  "private": true,
+  "description": "App de rifa com Google Apps Script + Google Sheets",
+  "scripts": {
+    "test": "node --test testes/servidor.test.js && node testes/ui.test.js"
+  }
+}

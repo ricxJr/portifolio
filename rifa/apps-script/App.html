@@ -1,0 +1,761 @@
+<script>
+(function () {
+  'use strict';
+
+  /* ================================================================
+   * Estado
+   * ================================================================ */
+  var CHAVE_SENHA = 'rifa.senha';
+  var senha = lerSessao(CHAVE_SENHA) || '';
+  var estado = null;            // { config, vendas, sorteios }
+  var donos = new Map();        // número → venda
+  var premiados = new Map();    // número → sorteio
+  var selecionados = new Set(); // números escolhidos no cadastro
+  var abaAtual = 'cadastro';
+  var ocupado = false;
+  var ultimoCarregamento = 0;
+  var destaqueNumero = null;
+
+  var $ = function (s) { return document.querySelector(s); };
+  var moeda = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+  var dataHora = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+
+  /* ================================================================
+   * Comunicação com o Apps Script
+   * ================================================================ */
+  function chamar(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      var runner = google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (e) {
+          var msg = (e && e.message) ? e.message : String(e || 'Erro desconhecido');
+          reject(new Error(msg.replace(/^(Error|Exception|Erro):\s*/i, '')));
+        });
+      runner[fn].apply(runner, args);
+    });
+  }
+
+  function tratarErro(e) {
+    if (e && e.message === 'SENHA_INVALIDA') {
+      senha = '';
+      gravarSessao(CHAVE_SENHA, '');
+      mostrarSenha(true);
+      return;
+    }
+    toast(e && e.message ? e.message : 'Erro inesperado.', 'erro');
+  }
+
+  /* ================================================================
+   * Inicialização
+   * ================================================================ */
+  function iniciar() {
+    ligarEventos();
+    chamar('precisaSenha')
+      .then(function (r) {
+        if (r.exigeSenha && !senha) { mostrarSenha(false); return; }
+        return carregar();
+      })
+      .catch(falhaInicial);
+  }
+
+  function falhaInicial(e) {
+    if (e && e.message === 'SENHA_INVALIDA') { tratarErro(e); return; }
+    $('#carregando').hidden = false;
+    $('#carregando').querySelector('.spinner').hidden = true;
+    $('#carregando').querySelector('p').textContent = 'Não foi possível carregar: ' + (e && e.message ? e.message : e);
+  }
+
+  function carregar() {
+    return chamar('obterEstado', senha).then(function (novo) {
+      aplicarEstado(novo);
+      $('#carregando').hidden = true;
+      $('#tela-senha').hidden = true;
+      $('#app').hidden = false;
+    });
+  }
+
+  function mostrarSenha(erro) {
+    $('#carregando').hidden = true;
+    $('#app').hidden = true;
+    $('#tela-senha').hidden = false;
+    $('#erro-senha').hidden = !erro;
+    $('#campo-senha').value = '';
+    $('#campo-senha').focus();
+  }
+
+  function aplicarEstado(novo) {
+    estado = novo;
+    ultimoCarregamento = Date.now();
+    donos = new Map();
+    estado.vendas.forEach(function (v) { v.numeros.forEach(function (n) { donos.set(n, v); }); });
+    premiados = new Map();
+    estado.sorteios.forEach(function (s) { premiados.set(s.numero, s); });
+
+    // Remove da seleção o que deixou de estar disponível.
+    var removidos = 0;
+    Array.from(selecionados).forEach(function (n) {
+      if (donos.has(n) || n > estado.config.totalNumeros) { selecionados.delete(n); removidos++; }
+    });
+
+    renderizarTudo();
+    if (removidos) sincronizarCampoNumeros();
+  }
+
+  /* ================================================================
+   * Renderização
+   * ================================================================ */
+  function renderizarTudo() {
+    renderizarCabecalho();
+    renderizarCadastro();
+    renderizarConferir();
+    renderizarSorteio();
+  }
+
+  function renderizarCabecalho() {
+    var c = estado.config;
+    var vendidos = donos.size;
+    document.title = c.nome;
+    $('#titulo-rifa').textContent = c.nome;
+    var partes = [c.totalNumeros + ' números'];
+    if (c.valorNumero) partes.push(moeda.format(c.valorNumero) + ' cada');
+    partes.push(c.premios.length + (c.premios.length === 1 ? ' prêmio' : ' prêmios'));
+    $('#subtitulo').textContent = partes.join(' · ');
+
+    $('#kpi-vendidos').textContent = vendidos;
+    $('#kpi-disponiveis').textContent = c.totalNumeros - vendidos;
+    $('#kpi-compradores').textContent = contarCompradores();
+    $('#kpi-valor-box').hidden = !c.valorNumero;
+    $('#kpi-valor').textContent = moeda.format(vendidos * c.valorNumero);
+    $('#barra-progresso').style.width = Math.min(100, (vendidos / c.totalNumeros) * 100) + '%';
+  }
+
+  function contarCompradores() {
+    var nomes = new Set();
+    estado.vendas.forEach(function (v) { nomes.add(normalizar(v.comprador)); });
+    return nomes.size;
+  }
+
+  function vendasEncerradas() { return estado.sorteios.length > 0; }
+
+  function formatarNumero(n) {
+    var largura = String(estado.config.totalNumeros).length;
+    return String(n).padStart(largura, '0');
+  }
+
+  /* ---------- Cadastro ---------- */
+  function renderizarCadastro() {
+    var encerrado = vendasEncerradas();
+    $('#aviso-encerrado').hidden = !encerrado;
+    Array.prototype.forEach.call(
+      $('#form-venda').querySelectorAll('input, button'),
+      function (el) { el.disabled = encerrado; }
+    );
+
+    var html = '';
+    for (var n = 1; n <= estado.config.totalNumeros; n++) {
+      var v = donos.get(n);
+      var cls = 'num' + (v ? ' vendido' : '') + (selecionados.has(n) ? ' sel' : '');
+      var titulo = v ? 'Nº ' + n + ' — ' + v.comprador : 'Nº ' + n + ' — livre';
+      html += '<button type="button" class="' + cls + '" data-n="' + n + '" title="' + esc(titulo) + '"' +
+        (v || encerrado ? ' disabled' : '') + ' aria-pressed="' + selecionados.has(n) + '">' +
+        formatarNumero(n) + '</button>';
+    }
+    $('#grade-cadastro').innerHTML = html;
+
+    // Sugestões de nomes de compradores já cadastrados.
+    var vistos = {};
+    $('#lista-compradores').innerHTML = estado.vendas
+      .map(function (v) { return v.comprador; })
+      .filter(function (nome) { var k = normalizar(nome); if (vistos[k]) return false; vistos[k] = true; return true; })
+      .sort(function (a, b) { return a.localeCompare(b, 'pt-BR'); })
+      .map(function (nome) { return '<option value="' + esc(nome) + '">'; })
+      .join('');
+
+    atualizarResumo();
+  }
+
+  function atualizarResumo() {
+    var lista = Array.from(selecionados).sort(function (a, b) { return a - b; });
+    var qtd = lista.length;
+    var valor = estado.config.valorNumero;
+    $('#resumo-qtd').textContent = qtd === 0
+      ? 'Nenhum número selecionado'
+      : qtd + (qtd === 1 ? ' número' : ' números') + (valor ? ' · ' + moeda.format(qtd * valor) : '');
+    $('#resumo-lista').textContent = lista.map(formatarNumero).join(', ');
+    $('#btn-registrar').disabled = qtd === 0 || vendasEncerradas();
+  }
+
+  function sincronizarCampoNumeros() {
+    $('#campo-numeros').value = compactar(Array.from(selecionados));
+    $('#aviso-numeros').hidden = true;
+  }
+
+  function atualizarBotoesGrade() {
+    Array.prototype.forEach.call($('#grade-cadastro').children, function (b) {
+      var sel = selecionados.has(Number(b.dataset.n));
+      b.classList.toggle('sel', sel);
+      b.setAttribute('aria-pressed', sel);
+    });
+    atualizarResumo();
+  }
+
+  /* ---------- Conferir ---------- */
+  function renderizarConferir() {
+    var html = '';
+    for (var n = 1; n <= estado.config.totalNumeros; n++) {
+      var v = donos.get(n);
+      var p = premiados.get(n);
+      var cls = 'num' + (v ? ' vendido' : '') + (p ? ' premiado' : '') + (destaqueNumero === n ? ' destaque' : '');
+      var titulo = 'Nº ' + n + (v ? ' — ' + v.comprador + (v.telefone ? ' (' + v.telefone + ')' : '') : ' — livre') +
+        (p ? ' — ' + p.premio : '');
+      html += '<button type="button" class="' + cls + '" data-n="' + n + '" title="' + esc(titulo) + '"' +
+        (v ? '' : ' disabled') + '>' + formatarNumero(n) + '</button>';
+    }
+    $('#grade-mapa').innerHTML = html;
+    renderizarVendas();
+  }
+
+  function renderizarVendas() {
+    var termo = $('#campo-busca').value.trim();
+    var termoNorm = normalizar(termo);
+    var soDigitos = /^\d+$/.test(termo);
+    var encerrado = vendasEncerradas();
+    var valor = estado.config.valorNumero;
+
+    var vendas = estado.vendas.filter(function (v) {
+      if (!termo) return true;
+      if (soDigitos && v.numeros.indexOf(Number(termo)) >= 0) return true;
+      if (soDigitos && v.telefone.replace(/\D/g, '').indexOf(termo) >= 0) return true;
+      return normalizar(v.comprador + ' ' + v.telefone + ' ' + v.observacao + ' ' + v.id).indexOf(termoNorm) >= 0;
+    }).sort(function (a, b) { return String(b.dataHora).localeCompare(String(a.dataHora)); });
+
+    $('#contagem-vendas').textContent = estado.vendas.length;
+
+    if (!vendas.length) {
+      $('#lista-vendas').innerHTML = '<div class="vazio">' +
+        (estado.vendas.length ? 'Nenhuma venda encontrada para "' + esc(termo) + '".' : 'Nenhuma venda registrada ainda.') +
+        '</div>';
+      return;
+    }
+
+    $('#lista-vendas').innerHTML = vendas.map(function (v) {
+      var meta = [v.telefone, formatarData(v.dataHora), v.observacao, '#' + v.id].filter(Boolean).map(esc).join(' · ');
+      var chips = v.numeros.map(function (n) {
+        var p = premiados.get(n);
+        return '<span class="chip' + (p ? ' chip--premiado' : '') + '"' + (p ? ' title="' + esc(p.premio) + '"' : '') + '>' +
+          formatarNumero(n) + (p ? ' 🏆' : '') + '</span>';
+      }).join('');
+      var destaque = destaqueNumero !== null && v.numeros.indexOf(destaqueNumero) >= 0;
+      return '<article class="venda' + (destaque ? ' destaque' : '') + '">' +
+        '<div><div class="venda__nome">' + esc(v.comprador) + '</div><div class="venda__meta">' + meta + '</div></div>' +
+        '<div class="venda__lado"><strong>' + v.numeros.length + (v.numeros.length === 1 ? ' número' : ' números') +
+        (valor ? ' · ' + moeda.format(v.numeros.length * valor) : '') + '</strong>' +
+        (encerrado ? '' : '<button type="button" class="btn btn--perigo-fantasma btn--icone" data-excluir="' + esc(v.id) + '">Excluir</button>') +
+        '</div><div class="venda__nums">' + chips + '</div></article>';
+    }).join('');
+  }
+
+  /* ---------- Sorteio ---------- */
+  function concorrentes() {
+    var lista = [];
+    donos.forEach(function (_, n) {
+      if (!premiados.has(n) && n <= estado.config.totalNumeros) lista.push(n);
+    });
+    return lista.sort(function (a, b) { return a - b; });
+  }
+
+  function renderizarSorteio(manterDisplay) {
+    var premios = estado.config.premios;
+    var feitos = estado.sorteios;
+    var proximo = feitos.length < premios.length ? feitos.length : -1;
+    var pool = concorrentes();
+
+    $('#lista-premios').innerHTML = premios.map(function (nome, i) {
+      var s = feitos[i];
+      var cls = 'premio' + (s ? ' feito' : '') + (i === proximo ? ' proximo' : '');
+      var res = s
+        ? 'Nº <b>' + formatarNumero(s.numero) + '</b> — ' + esc(s.comprador) + (s.telefone ? ' · ' + esc(s.telefone) : '') +
+          '<br><span class="pequeno">' + formatarData(s.dataHora) + ' · entre ' + s.concorrentes + ' números</span>'
+        : (i === proximo ? 'Próximo a ser sorteado' : 'Aguardando');
+      return '<li class="' + cls + '"><span class="premio__ordem">' + (i + 1) + 'º</span>' +
+        '<div><div class="premio__nome">' + esc(nome) + '</div><div class="premio__res">' + res + '</div></div></li>';
+    }).join('');
+
+    var btn = $('#btn-sortear');
+    if (proximo === -1) {
+      $('#sorteio-rotulo').textContent = 'Sorteio concluído';
+      $('#sorteio-premio').textContent = 'Todos os prêmios foram sorteados 🎉';
+      btn.textContent = 'Sorteio concluído';
+      btn.disabled = true;
+      $('#sorteio-info').textContent = '';
+    } else {
+      $('#sorteio-rotulo').textContent = 'Próximo prêmio · ' + (proximo + 1) + 'º de ' + premios.length;
+      $('#sorteio-premio').textContent = premios[proximo];
+      btn.textContent = 'Sortear ' + (proximo + 1) + 'º prêmio';
+      btn.disabled = pool.length === 0 || ocupado;
+      $('#sorteio-info').textContent = pool.length
+        ? 'Concorrem ' + pool.length + (pool.length === 1 ? ' número vendido.' : ' números vendidos.')
+        : 'Nenhum número vendido disponível para sortear.';
+    }
+
+    if (!manterDisplay) {
+      var ultimo = feitos[feitos.length - 1];
+      var display = $('#display');
+      display.classList.remove('girando', 'revelado');
+      if (ultimo) {
+        display.classList.add('revelado');
+        $('#display-numero').textContent = formatarNumero(ultimo.numero);
+        $('#display-ganhador').textContent = ultimo.premio + ': ' + ultimo.comprador;
+      } else {
+        $('#display-numero').textContent = '?'.repeat(String(estado.config.totalNumeros).length);
+        $('#display-ganhador').innerHTML = '&nbsp;';
+      }
+    }
+    $('#btn-reiniciar').hidden = feitos.length === 0;
+  }
+
+  /* ================================================================
+   * Ações
+   * ================================================================ */
+  function registrarVenda(ev) {
+    ev.preventDefault();
+    if (ocupado) return;
+    var comprador = $('#campo-comprador').value.trim();
+    var numeros = Array.from(selecionados).sort(function (a, b) { return a - b; });
+    if (!comprador) { toast('Informe o nome do comprador.', 'erro'); $('#campo-comprador').focus(); return; }
+    if (!numeros.length) { toast('Selecione ao menos um número.', 'erro'); return; }
+
+    var valor = estado.config.valorNumero;
+    confirmar({
+      titulo: 'Registrar venda?',
+      html: '<b>' + esc(comprador) + '</b> — ' + numeros.length + (numeros.length === 1 ? ' número' : ' números') +
+        (valor ? ' (' + moeda.format(numeros.length * valor) + ')' : '') + '<br><span class="chip">' +
+        numeros.map(formatarNumero).join('</span> <span class="chip">') + '</span>',
+      ok: 'Registrar',
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return chamar('registrarVenda', senha, {
+        comprador: comprador,
+        telefone: $('#campo-telefone').value,
+        observacao: $('#campo-obs').value,
+        numeros: numeros,
+      }).then(function (novo) {
+        selecionados.clear();
+        $('#form-venda').reset();
+        $('#campo-qtd-aleatoria').value = 1;
+        $('#aviso-numeros').hidden = true;
+        aplicarEstado(novo);
+        toast('Venda registrada para ' + comprador + ' ✔', 'ok');
+        $('#campo-comprador').focus();
+      }).catch(function (e) {
+        tratarErro(e);
+        return carregar().catch(function () {});
+      });
+    }).finally(function () { bloquear(false); });
+  }
+
+  function excluirVenda(id) {
+    var v = estado.vendas.find(function (x) { return x.id === id; });
+    if (!v) return;
+    confirmar({
+      titulo: 'Excluir venda?',
+      html: 'A venda de <b>' + esc(v.comprador) + '</b> (' + v.numeros.map(formatarNumero).join(', ') +
+        ') será removida e os números voltarão a ficar livres.',
+      ok: 'Excluir',
+      perigo: true,
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return chamar('excluirVenda', senha, id)
+        .then(function (novo) { aplicarEstado(novo); toast('Venda excluída.', 'ok'); })
+        .catch(function (e) { tratarErro(e); return carregar().catch(function () {}); });
+    }).finally(function () { bloquear(false); });
+  }
+
+  function sortear() {
+    if (ocupado) return;
+    var pool = concorrentes();
+    var ordem = estado.sorteios.length;
+    var premio = estado.config.premios[ordem];
+    if (!pool.length || premio === undefined) return;
+
+    confirmar({
+      titulo: 'Sortear ' + (ordem + 1) + 'º prêmio?',
+      html: '<b>' + esc(premio) + '</b><br>Concorrem ' + pool.length + ' números vendidos. O resultado é gravado na planilha e não pode ser desfeito sem reiniciar todos os sorteios.',
+      ok: 'Sortear agora',
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return animarSorteio(pool, chamar('sortear', senha))
+        .then(function (r) {
+          aplicarEstadoSemDisplay(r.estado);
+          toast('🏆 ' + r.resultado.premio + ': nº ' + formatarNumero(r.resultado.numero) + ' — ' + r.resultado.comprador, 'ok');
+        })
+        .catch(function (e) {
+          renderizarSorteio(false);
+          tratarErro(e);
+          return carregar().catch(function () {});
+        });
+    }).finally(function () { bloquear(false); renderizarSorteio(true); });
+  }
+
+  function aplicarEstadoSemDisplay(novo) {
+    estado = novo;
+    ultimoCarregamento = Date.now();
+    donos = new Map();
+    estado.vendas.forEach(function (v) { v.numeros.forEach(function (n) { donos.set(n, v); }); });
+    premiados = new Map();
+    estado.sorteios.forEach(function (s) { premiados.set(s.numero, s); });
+    renderizarCabecalho();
+    renderizarCadastro();
+    renderizarConferir();
+    renderizarSorteio(true);
+  }
+
+  /** Animação puramente visual: o resultado vem do servidor. */
+  function animarSorteio(pool, promessa) {
+    var display = $('#display');
+    var el = $('#display-numero');
+    var ganhador = $('#display-ganhador');
+    var girando = true;
+    var inicio = Date.now();
+
+    display.classList.remove('revelado');
+    display.classList.add('girando');
+    ganhador.innerHTML = 'Sorteando…';
+
+    function aleatorioVisual() { return formatarNumero(pool[Math.floor(Math.random() * pool.length)]); }
+    (function giro() {
+      if (!girando) return;
+      el.textContent = aleatorioVisual();
+      setTimeout(giro, 55);
+    })();
+
+    return promessa.then(function (r) {
+      var espera = Math.max(0, 1800 - (Date.now() - inicio));
+      return esperar(espera).then(function () {
+        girando = false;
+        var atraso = 70;
+        var passos = 9;
+        function desacelera(i) {
+          if (i >= passos) return Promise.resolve();
+          el.textContent = aleatorioVisual();
+          return esperar(atraso).then(function () { atraso *= 1.3; return desacelera(i + 1); });
+        }
+        return desacelera(0);
+      }).then(function () {
+        display.classList.remove('girando');
+        void display.offsetWidth; // reinicia a animação CSS
+        display.classList.add('revelado');
+        el.textContent = formatarNumero(r.resultado.numero);
+        ganhador.textContent = r.resultado.premio + ': ' + r.resultado.comprador +
+          (r.resultado.telefone ? ' · ' + r.resultado.telefone : '');
+        return r;
+      });
+    }, function (e) {
+      girando = false;
+      display.classList.remove('girando');
+      throw e;
+    });
+  }
+
+  function reiniciarSorteios() {
+    confirmar({
+      titulo: 'Reiniciar sorteios?',
+      html: 'Todos os resultados serão apagados da aba <b>Sorteios</b> (o histórico fica na aba <b>Auditoria</b>). ' +
+        'Digite <b>REINICIAR</b> para confirmar.',
+      ok: 'Reiniciar',
+      perigo: true,
+      exigir: 'REINICIAR',
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return chamar('reiniciarSorteios', senha)
+        .then(function (novo) { aplicarEstado(novo); toast('Sorteios reiniciados.', 'ok'); })
+        .catch(tratarErro);
+    }).finally(function () { bloquear(false); });
+  }
+
+  function escolherAleatorios() {
+    var qtd = parseInt($('#campo-qtd-aleatoria').value, 10);
+    var livres = [];
+    for (var n = 1; n <= estado.config.totalNumeros; n++) {
+      if (!donos.has(n) && !selecionados.has(n)) livres.push(n);
+    }
+    if (!(qtd >= 1)) { toast('Informe a quantidade.', 'erro'); return; }
+    if (qtd > livres.length) { toast('Só há ' + livres.length + ' números livres.', 'erro'); return; }
+    for (var i = 0; i < qtd; i++) {
+      var idx = aleatorioSeguro(livres.length);
+      selecionados.add(livres[idx]);
+      livres.splice(idx, 1);
+    }
+    sincronizarCampoNumeros();
+    atualizarBotoesGrade();
+  }
+
+  function copiarLivres() {
+    var livres = [];
+    for (var n = 1; n <= estado.config.totalNumeros; n++) if (!donos.has(n)) livres.push(formatarNumero(n));
+    var texto = estado.config.nome + ' — números livres (' + livres.length + '):\n' + livres.join(', ');
+    copiar(texto).then(
+      function () { toast('Números livres copiados.', 'ok'); },
+      function () { toast('Não foi possível copiar automaticamente.', 'erro'); }
+    );
+  }
+
+  function trocarAba(nome) {
+    abaAtual = nome;
+    document.querySelectorAll('.aba').forEach(function (b) {
+      var ativa = b.dataset.aba === nome;
+      b.classList.toggle('ativa', ativa);
+      b.setAttribute('aria-selected', ativa);
+    });
+    ['cadastro', 'conferir', 'sorteio'].forEach(function (p) { $('#painel-' + p).hidden = p !== nome; });
+    // Mantém os dados frescos quando várias pessoas usam o app ao mesmo tempo.
+    if (!ocupado && Date.now() - ultimoCarregamento > 15000) carregar().catch(tratarErro);
+  }
+
+  function bloquear(sim) {
+    ocupado = sim;
+    document.body.style.cursor = sim ? 'progress' : '';
+    $('#btn-atualizar').disabled = sim;
+    if (estado) {
+      $('#btn-registrar').disabled = sim || selecionados.size === 0 || vendasEncerradas();
+      $('#btn-sortear').disabled = sim || concorrentes().length === 0 ||
+        estado.sorteios.length >= estado.config.premios.length;
+      $('#btn-reiniciar').disabled = sim;
+    }
+  }
+
+  /* ================================================================
+   * Eventos
+   * ================================================================ */
+  function ligarEventos() {
+    $('#form-senha').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      senha = $('#campo-senha').value.trim();
+      gravarSessao(CHAVE_SENHA, senha);
+      $('#tela-senha').hidden = true;
+      $('#carregando').hidden = false;
+      carregar().catch(falhaInicial);
+    });
+
+    document.querySelectorAll('.aba').forEach(function (b) {
+      b.addEventListener('click', function () { trocarAba(b.dataset.aba); });
+    });
+
+    $('#btn-atualizar').addEventListener('click', function () {
+      bloquear(true);
+      carregar().then(function () { toast('Dados atualizados.', 'ok'); }).catch(tratarErro)
+        .finally(function () { bloquear(false); });
+    });
+
+    $('#grade-cadastro').addEventListener('click', function (ev) {
+      var b = ev.target.closest('.num');
+      if (!b || b.disabled) return;
+      var n = Number(b.dataset.n);
+      if (selecionados.has(n)) selecionados.delete(n); else selecionados.add(n);
+      sincronizarCampoNumeros();
+      atualizarBotoesGrade();
+    });
+
+    $('#campo-numeros').addEventListener('input', function () {
+      var r = interpretarNumeros(this.value, estado.config.totalNumeros);
+      var vendidos = r.numeros.filter(function (n) { return donos.has(n); });
+      selecionados = new Set(r.numeros.filter(function (n) { return !donos.has(n); }));
+      var avisos = [];
+      if (r.invalidos.length) avisos.push('Ignorado(s): ' + r.invalidos.join(', '));
+      if (vendidos.length) avisos.push('Já vendido(s): ' + vendidos.map(formatarNumero).join(', '));
+      $('#aviso-numeros').textContent = avisos.join(' · ');
+      $('#aviso-numeros').hidden = !avisos.length;
+      atualizarBotoesGrade();
+    });
+
+    $('#campo-comprador').addEventListener('change', function () {
+      var nome = normalizar(this.value);
+      var anterior = estado.vendas.find(function (v) { return normalizar(v.comprador) === nome && v.telefone; });
+      if (anterior && !$('#campo-telefone').value) $('#campo-telefone').value = anterior.telefone;
+    });
+
+    $('#btn-limpar').addEventListener('click', function () {
+      selecionados.clear();
+      sincronizarCampoNumeros();
+      atualizarBotoesGrade();
+    });
+    $('#btn-aleatorio').addEventListener('click', escolherAleatorios);
+    $('#form-venda').addEventListener('submit', registrarVenda);
+
+    $('#grade-mapa').addEventListener('click', function (ev) {
+      var b = ev.target.closest('.num');
+      if (!b || b.disabled) return;
+      var n = Number(b.dataset.n);
+      destaqueNumero = destaqueNumero === n ? null : n;
+      $('#campo-busca').value = destaqueNumero === null ? '' : String(n);
+      renderizarConferir();
+      var alvo = document.querySelector('.venda.destaque');
+      if (alvo) alvo.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    $('#campo-busca').addEventListener('input', function () {
+      var t = this.value.trim();
+      destaqueNumero = /^\d+$/.test(t) && donos.has(Number(t)) ? Number(t) : null;
+      renderizarConferir();
+    });
+    $('#lista-vendas').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-excluir]');
+      if (b && !ocupado) excluirVenda(b.getAttribute('data-excluir'));
+    });
+    $('#btn-copiar-livres').addEventListener('click', copiarLivres);
+
+    $('#btn-sortear').addEventListener('click', sortear);
+    $('#btn-reiniciar').addEventListener('click', reiniciarSorteios);
+  }
+
+  /* ================================================================
+   * Diálogo e avisos
+   * ================================================================ */
+  function confirmar(op) {
+    return new Promise(function (resolve) {
+      var dialogo = $('#dialogo');
+      var campo = $('#dialogo-campo');
+      var ok = $('#dialogo-ok');
+      var cancelar = $('#dialogo-cancelar');
+      $('#dialogo-titulo').textContent = op.titulo;
+      $('#dialogo-texto').innerHTML = op.html || '';
+      ok.textContent = op.ok || 'Confirmar';
+      ok.className = 'btn ' + (op.perigo ? 'btn--perigo' : 'btn--primario');
+      campo.hidden = !op.exigir;
+      campo.value = '';
+      campo.placeholder = op.exigir || '';
+      ok.disabled = !!op.exigir;
+      dialogo.hidden = false;
+      (op.exigir ? campo : ok).focus();
+
+      function validar() { ok.disabled = campo.value.trim().toUpperCase() !== op.exigir; }
+      function fechar(resposta) {
+        dialogo.hidden = true;
+        ok.removeEventListener('click', sim);
+        cancelar.removeEventListener('click', nao);
+        dialogo.removeEventListener('keydown', teclas);
+        dialogo.removeEventListener('click', fora);
+        campo.removeEventListener('input', validar);
+        resolve(resposta);
+      }
+      function sim() { if (!ok.disabled) fechar(true); }
+      function nao() { fechar(false); }
+      function teclas(e) {
+        if (e.key === 'Escape') nao();
+        if (e.key === 'Enter' && e.target === campo) sim();
+      }
+      function fora(e) { if (e.target === dialogo) nao(); }
+
+      ok.addEventListener('click', sim);
+      cancelar.addEventListener('click', nao);
+      dialogo.addEventListener('keydown', teclas);
+      dialogo.addEventListener('click', fora);
+      if (op.exigir) campo.addEventListener('input', validar);
+    });
+  }
+
+  function toast(texto, tipo) {
+    var el = document.createElement('div');
+    el.className = 'toast' + (tipo ? ' toast--' + tipo : '');
+    el.textContent = texto;
+    $('#toasts').appendChild(el);
+    setTimeout(function () { el.remove(); }, tipo === 'erro' ? 6000 : 3500);
+  }
+
+  /* ================================================================
+   * Utilitários
+   * ================================================================ */
+  /** "7, 12 30-35" → { numeros: [7,12,30..35], invalidos: [] } */
+  function interpretarNumeros(texto, total) {
+    var numeros = new Set();
+    var invalidos = [];
+    String(texto || '').replace(/\s*-\s*/g, '-').split(/[\s,;]+/).forEach(function (t) {
+      if (!t) return;
+      var faixa = /^(\d+)-(\d+)$/.exec(t);
+      if (faixa) {
+        var a = Number(faixa[1]), b = Number(faixa[2]);
+        if (a > b) { var x = a; a = b; b = x; }
+        if (a < 1 || b > total) { invalidos.push(t); return; }
+        for (var n = a; n <= b; n++) numeros.add(n);
+      } else if (/^\d+$/.test(t) && Number(t) >= 1 && Number(t) <= total) {
+        numeros.add(Number(t));
+      } else {
+        invalidos.push(t);
+      }
+    });
+    return { numeros: Array.from(numeros).sort(function (a, b) { return a - b; }), invalidos: invalidos };
+  }
+
+  /** [1,2,3,7] → "1-3, 7" */
+  function compactar(lista) {
+    lista = lista.slice().sort(function (a, b) { return a - b; });
+    var partes = [];
+    for (var i = 0; i < lista.length; i++) {
+      var ini = lista[i];
+      while (i + 1 < lista.length && lista[i + 1] === lista[i] + 1) i++;
+      partes.push(ini === lista[i] ? String(ini) : ini + '-' + lista[i]);
+    }
+    return partes.join(', ');
+  }
+
+  /** Inteiro uniforme em [0, max) com crypto.getRandomValues (sem viés de módulo). */
+  function aleatorioSeguro(max) {
+    var limite = Math.floor(4294967296 / max) * max;
+    var buf = new Uint32Array(1);
+    do { crypto.getRandomValues(buf); } while (buf[0] >= limite);
+    return buf[0] % max;
+  }
+
+  function copiar(texto) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(texto).catch(function () { return copiarFallback(texto); });
+    }
+    return copiarFallback(texto);
+  }
+  function copiarFallback(texto) {
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement('textarea');
+      ta.value = texto;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove();
+      if (ok) resolve(); else reject(new Error('copy'));
+    });
+  }
+
+  function esperar(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function formatarData(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    return isNaN(d) ? String(iso) : dataHora.format(d);
+  }
+
+  function normalizar(s) {
+    return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function lerSessao(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+  function gravarSessao(k, v) { try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch (e) { /* ignora */ } }
+
+  // Exposto apenas para testes automatizados.
+  window.__rifa = { interpretarNumeros: interpretarNumeros, compactar: compactar };
+
+  iniciar();
+})();
+</script>

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rifa</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap">
+  <?!= incluir('Estilos'); ?>
+</head>
+<body>
+  <div id="carregando" class="carregando">
+    <div class="spinner" aria-hidden="true"></div>
+    <p>Carregando a rifa…</p>
+  </div>
+
+  <!-- Tela de senha -->
+  <section id="tela-senha" class="tela-senha" hidden>
+    <form id="form-senha" class="cartao cartao--senha">
+      <div class="marca marca--grande" aria-hidden="true">🎟️</div>
+      <h1>Acesso à rifa</h1>
+      <p class="muted">Informe a senha definida na aba <b>Config</b> da planilha.</p>
+      <input id="campo-senha" type="password" autocomplete="current-password" placeholder="Senha" required>
+      <p id="erro-senha" class="erro" hidden>Senha incorreta.</p>
+      <button class="btn btn--primario btn--bloco" type="submit">Entrar</button>
+    </form>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <header class="topo">
+      <div class="topo__marca">
+        <span class="marca" aria-hidden="true">🎟️</span>
+        <div>
+          <h1 id="titulo-rifa">Rifa</h1>
+          <p class="muted" id="subtitulo">—</p>
+        </div>
+      </div>
+      <button id="btn-atualizar" class="btn btn--fantasma" type="button" title="Atualizar dados da planilha">
+        <span aria-hidden="true">↻</span> Atualizar
+      </button>
+    </header>
+
+    <section class="kpis" aria-label="Resumo">
+      <div class="kpi"><span class="kpi__rotulo">Vendidos</span><strong id="kpi-vendidos">0</strong></div>
+      <div class="kpi"><span class="kpi__rotulo">Disponíveis</span><strong id="kpi-disponiveis">0</strong></div>
+      <div class="kpi"><span class="kpi__rotulo">Compradores</span><strong id="kpi-compradores">0</strong></div>
+      <div class="kpi" id="kpi-valor-box"><span class="kpi__rotulo">Arrecadado</span><strong id="kpi-valor">R$ 0,00</strong></div>
+      <div class="kpi kpi--barra" aria-hidden="true"><div class="barra"><div id="barra-progresso"></div></div></div>
+    </section>
+
+    <nav class="abas" role="tablist">
+      <button class="aba ativa" role="tab" data-aba="cadastro" aria-selected="true">Cadastrar</button>
+      <button class="aba" role="tab" data-aba="conferir" aria-selected="false">Conferir</button>
+      <button class="aba" role="tab" data-aba="sorteio" aria-selected="false">Sorteio</button>
+    </nav>
+
+    <!-- ================= CADASTRO ================= -->
+    <main>
+      <section id="painel-cadastro" class="painel" role="tabpanel">
+        <div id="aviso-encerrado" class="aviso" hidden>
+          🔒 Vendas encerradas: o sorteio já começou. Para voltar a vender, reinicie os sorteios na aba <b>Sorteio</b>.
+        </div>
+
+        <form id="form-venda" class="grade-cadastro" autocomplete="off">
+          <div class="cartao">
+            <h2>Comprador</h2>
+            <label class="campo">
+              <span>Nome *</span>
+              <input id="campo-comprador" list="lista-compradores" maxlength="80" required placeholder="Nome de quem comprou">
+              <datalist id="lista-compradores"></datalist>
+            </label>
+            <label class="campo">
+              <span>Telefone</span>
+              <input id="campo-telefone" maxlength="30" inputmode="tel" placeholder="(00) 00000-0000">
+            </label>
+            <label class="campo">
+              <span>Observação</span>
+              <input id="campo-obs" maxlength="200" placeholder="Ex.: pagou via Pix">
+            </label>
+
+            <h2 class="mt">Números</h2>
+            <label class="campo">
+              <span>Digite os números <small class="muted">(ex.: 7, 12, 30-35)</small></span>
+              <input id="campo-numeros" placeholder="Ou clique nos números ao lado">
+            </label>
+            <p id="aviso-numeros" class="erro" hidden></p>
+            <div class="linha">
+              <label class="campo campo--curto">
+                <span>Quantidade</span>
+                <input id="campo-qtd-aleatoria" type="number" min="1" value="1">
+              </label>
+              <button id="btn-aleatorio" class="btn btn--secundario" type="button">🎲 Escolher para mim</button>
+            </div>
+          </div>
+
+          <div class="cartao">
+            <div class="cartao__cabecalho">
+              <h2>Escolha os números</h2>
+              <div class="legenda">
+                <span><i class="ponto ponto--livre"></i>Livre</span>
+                <span><i class="ponto ponto--selecionado"></i>Selecionado</span>
+                <span><i class="ponto ponto--vendido"></i>Vendido</span>
+              </div>
+            </div>
+            <div id="grade-cadastro" class="grade-numeros" role="group" aria-label="Números da rifa"></div>
+          </div>
+
+          <div class="resumo-venda">
+            <div>
+              <strong id="resumo-qtd">Nenhum número selecionado</strong>
+              <p class="muted" id="resumo-lista"></p>
+            </div>
+            <div class="resumo-venda__acoes">
+              <button id="btn-limpar" class="btn btn--fantasma" type="button">Limpar</button>
+              <button id="btn-registrar" class="btn btn--primario" type="submit">Registrar venda</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ================= CONFERIR ================= -->
+      <section id="painel-conferir" class="painel" role="tabpanel" hidden>
+        <div class="cartao">
+          <div class="cartao__cabecalho">
+            <h2>Mapa dos números</h2>
+            <div class="legenda">
+              <span><i class="ponto ponto--livre"></i>Livre</span>
+              <span><i class="ponto ponto--vendido"></i>Vendido</span>
+              <span><i class="ponto ponto--premiado"></i>Sorteado</span>
+            </div>
+          </div>
+          <div id="grade-mapa" class="grade-numeros grade-numeros--mapa"></div>
+          <div class="linha linha--fim mt">
+            <button id="btn-copiar-livres" class="btn btn--secundario" type="button">📋 Copiar números livres</button>
+          </div>
+        </div>
+
+        <div class="cartao">
+          <div class="cartao__cabecalho">
+            <h2>Vendas <span id="contagem-vendas" class="selo">0</span></h2>
+            <input id="campo-busca" class="busca" type="search" placeholder="Buscar por nome, telefone ou número">
+          </div>
+          <div id="lista-vendas" class="lista-vendas"></div>
+        </div>
+      </section>
+
+      <!-- ================= SORTEIO ================= -->
+      <section id="painel-sorteio" class="painel" role="tabpanel" hidden>
+        <div class="sorteio">
+          <div class="cartao cartao--palco">
+            <p class="muted" id="sorteio-rotulo">Próximo prêmio</p>
+            <h2 id="sorteio-premio" class="sorteio__premio">—</h2>
+            <div id="display" class="display" aria-live="polite">
+              <span id="display-numero">???</span>
+            </div>
+            <p id="display-ganhador" class="ganhador">&nbsp;</p>
+            <button id="btn-sortear" class="btn btn--primario btn--grande" type="button">Sortear</button>
+            <p id="sorteio-info" class="muted pequeno"></p>
+          </div>
+
+          <div class="cartao">
+            <h2>Prêmios</h2>
+            <ol id="lista-premios" class="lista-premios"></ol>
+            <div class="nota">
+              <b>Como o sorteio é justo</b>
+              <ul>
+                <li>Só concorrem números <b>vendidos</b>; um número já sorteado não concorre de novo.</li>
+                <li>O número é escolhido no servidor com gerador aleatório criptográfico e amostragem sem viés.</li>
+                <li>Cada resultado é gravado na aba <b>Sorteios</b> e na <b>Auditoria</b> com data e hora.</li>
+                <li>A animação é apenas visual: o resultado já vem definido do servidor.</li>
+              </ul>
+            </div>
+            <div class="linha linha--fim">
+              <button id="btn-reiniciar" class="btn btn--perigo-fantasma" type="button">Reiniciar sorteios</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Diálogo de confirmação -->
+  <div id="dialogo" class="dialogo" hidden role="dialog" aria-modal="true" aria-labelledby="dialogo-titulo">
+    <div class="dialogo__caixa">
+      <h2 id="dialogo-titulo">Confirmar</h2>
+      <div id="dialogo-texto" class="dialogo__texto"></div>
+      <input id="dialogo-campo" hidden>
+      <div class="linha linha--fim">
+        <button id="dialogo-cancelar" class="btn btn--fantasma" type="button">Cancelar</button>
+        <button id="dialogo-ok" class="btn btn--primario" type="button">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <?!= incluir('App'); ?>
+</body>
+</html>
