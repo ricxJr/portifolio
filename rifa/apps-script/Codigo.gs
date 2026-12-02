@@ -8,9 +8,21 @@
  *   Sorteios  → resultado de cada prêmio sorteado
  *   Auditoria → histórico de todas as operações
  *
+ * Acesso:
+ *   - Público (sem senha): vê números vendidos, nomes abreviados, resultados e histórico.
+ *   - Administrador (SENHA da aba Config): vende, exclui e sorteia.
+ *
  * Toda operação de escrita roda sob LockService, então dois vendedores
  * usando o app ao mesmo tempo nunca vendem o mesmo número.
+ *
+ * Código-fonte aberto para auditoria: https://github.com/ricxJr/rifa
  */
+
+const LIMITE_NUMEROS = 10000;
+const SENHA_MINIMA = 8;
+const VERSAO = '1.1.0';
+const URL_CODIGO_PADRAO = 'https://github.com/ricxJr/rifa';
+const CHAVE_CACHE_PUBLICO = 'estadoPublico';
 
 const ABA = {
   CONFIG: 'Config',
@@ -32,7 +44,8 @@ const CONFIG_PADRAO = [
   ['NOME_RIFA', 'Rifa Solidária', 'Nome exibido no app'],
   ['TOTAL_NUMEROS', 200, 'Quantidade de números (de 1 até este valor)'],
   ['VALOR_NUMERO', 10, 'Valor de cada número em R$ (0 = não exibir valores)'],
-  ['SENHA', '', 'Senha de acesso ao app (vazio = sem senha)'],
+  ['SENHA', '', 'Senha do administrador (mínimo 8 caracteres). Gerada automaticamente se vazia.'],
+  ['URL_CODIGO', URL_CODIGO_PADRAO, 'Link público do código-fonte (auditoria)'],
   ['PREMIO_1', '1º prêmio', 'Descrição do 1º prêmio'],
   ['PREMIO_2', '2º prêmio', 'Descrição do 2º prêmio'],
   ['PREMIO_3', '3º prêmio', 'Descrição do 3º prêmio'],
@@ -40,7 +53,6 @@ const CONFIG_PADRAO = [
   ['PREMIO_5', '5º prêmio', 'Descrição do 5º prêmio'],
 ];
 
-const LIMITE_NUMEROS = 10000;
 
 /* ------------------------------------------------------------------ */
 /* Web app e menu                                                      */
@@ -72,7 +84,13 @@ function prepararPlanilha() {
   PropertiesService.getScriptProperties().setProperty('PLANILHA_ID', ss.getId());
   garantirEstrutura_(ss);
   atualizarAbaNumeros_(ss);
-  const msg = 'Planilha pronta. Ajuste a aba "Config" e publique o app (Implantar → Nova implantação → App da Web).';
+  let msg = 'Planilha pronta. Ajuste a aba "Config" e publique o app (Implantar → Nova implantação → App da Web).';
+  if (lerConfig_(ss).senha.length < SENHA_MINIMA) {
+    const nova = gerarSenha_();
+    definirConfig_(ss, 'SENHA', nova);
+    msg += '\n\nSenha do administrador gerada: ' + nova + '\n(fica na aba Config, linha SENHA; não compartilhe a planilha.)';
+  }
+  limparCachePublico_();
   try {
     SpreadsheetApp.getUi().alert(msg);
   } catch (e) {
@@ -88,11 +106,30 @@ function atualizarApuracao() {
 /* API chamada pelo app (google.script.run)                            */
 /* ------------------------------------------------------------------ */
 
-/** Informa se o app exige senha (não revela a senha). */
-function precisaSenha() {
+/**
+ * Visão PÚBLICA (sem senha): números vendidos, nomes abreviados, resultados e histórico
+ * do sorteio. Nunca inclui telefone, observação ou nome completo.
+ * Fica em cache por alguns segundos para aguentar muitos visitantes.
+ */
+function obterEstadoPublico() {
+  const cache = CacheService.getScriptCache();
+  const emCache = cache.get(CHAVE_CACHE_PUBLICO);
+  if (emCache) return JSON.parse(emCache);
+
   const ss = planilha_();
   garantirEstrutura_(ss);
-  return { exigeSenha: !!lerConfig_(ss).senha };
+  const publico = montarEstadoPublico_(ss);
+  try {
+    cache.put(CHAVE_CACHE_PUBLICO, JSON.stringify(publico), 10);
+  } catch (e) {
+    // Cache é só otimização.
+  }
+  return publico;
+}
+
+/** Login do administrador: valida a senha e devolve o estado completo. */
+function entrarAdmin(senha) {
+  return obterEstado(senha);
 }
 
 function obterEstado(senha) {
@@ -221,8 +258,8 @@ function sortear(senha) {
     ]]);
 
     atualizarAbaNumeros_(ss);
-    auditar_(ss, 'SORTEIO', premio + ' → nº ' + escolhido.numero + ' (' + escolhido.venda.comprador +
-      ') entre ' + concorrentes.length + ' números');
+    auditar_(ss, 'SORTEIO', ordem + 'º prêmio (' + premio + ') → nº ' + escolhido.numero +
+      ' entre ' + concorrentes.length + ' números');
 
     return {
       resultado: {
@@ -268,7 +305,11 @@ function montarEstado_(ss) {
       totalNumeros: cfg.totalNumeros,
       valorNumero: cfg.valorNumero,
       premios: cfg.premios,
+      urlCodigo: cfg.urlCodigo,
+      versao: VERSAO,
     },
+    admin: true,
+    historico: lerHistoricoPublico_(ss),
     vendas: lerVendas_(ss).map((v) => ({
       id: v.id,
       dataHora: v.dataHora,
@@ -280,6 +321,56 @@ function montarEstado_(ss) {
     sorteios: lerSorteios_(ss),
     atualizadoEm: new Date().toISOString(),
   };
+}
+
+function montarEstadoPublico_(ss) {
+  const cfg = lerConfig_(ss);
+  return {
+    config: {
+      nome: cfg.nome,
+      totalNumeros: cfg.totalNumeros,
+      valorNumero: cfg.valorNumero,
+      premios: cfg.premios,
+      urlCodigo: cfg.urlCodigo,
+      versao: VERSAO,
+    },
+    admin: false,
+    historico: lerHistoricoPublico_(ss),
+    vendas: lerVendas_(ss).map((v) => ({
+      id: v.id,
+      dataHora: v.dataHora,
+      comprador: abreviarNome_(v.comprador),
+      telefone: '',
+      observacao: '',
+      numeros: v.numeros,
+    })),
+    sorteios: lerSorteios_(ss).map((s) => ({
+      ordem: s.ordem,
+      premio: s.premio,
+      numero: s.numero,
+      comprador: abreviarNome_(s.comprador),
+      telefone: '',
+      idVenda: s.idVenda,
+      dataHora: s.dataHora,
+      concorrentes: s.concorrentes,
+    })),
+    atualizadoEm: new Date().toISOString(),
+  };
+}
+
+/** Eventos de sorteio e reinício (sem dados pessoais) para transparência. */
+function lerHistoricoPublico_(ss) {
+  return linhasDados_(ss.getSheetByName(ABA.AUDITORIA), 4)
+    .filter((l) => l[2] === 'SORTEIO' || l[2] === 'REINÍCIO DOS SORTEIOS')
+    .map((l) => ({ dataHora: paraIso_(l[0]), acao: String(l[2]), detalhes: textoCelula_(l[3]) }));
+}
+
+/** "Maria da Silva" → "Maria S." */
+function abreviarNome_(nome) {
+  const partes = String(nome || '').trim().split(/\s+/).filter(Boolean);
+  if (partes.length <= 1) return partes[0] || '';
+  const ultimo = partes[partes.length - 1];
+  return partes[0] + ' ' + ultimo.charAt(0).toUpperCase() + '.';
 }
 
 function lerConfig_(ss) {
@@ -304,6 +395,7 @@ function lerConfig_(ss) {
     totalNumeros: total >= 1 && total <= LIMITE_NUMEROS ? total : 200,
     valorNumero: isFinite(valor) && valor > 0 ? Math.round(valor * 100) / 100 : 0,
     senha: String(mapa.SENHA === undefined ? '' : mapa.SENHA).trim(),
+    urlCodigo: /^https:\/\//.test(String(mapa.URL_CODIGO || '')) ? String(mapa.URL_CODIGO).trim() : URL_CODIGO_PADRAO,
     premios: premios.length ? premios : ['Prêmio único'],
   };
 }
@@ -377,6 +469,22 @@ function garantirEstrutura_(ss) {
   });
 }
 
+function definirConfig_(ss, chave, valor) {
+  const aba = ss.getSheetByName(ABA.CONFIG);
+  const linhas = linhasDados_(aba, 1);
+  const i = linhas.findIndex((l) => String(l[0]).trim().toUpperCase() === chave);
+  const linha = i >= 0 ? i + 2 : aba.getLastRow() + 1;
+  aba.getRange(linha, 1, 1, 2).setValues([[chave, valor]]);
+}
+
+function limparCachePublico_() {
+  try {
+    CacheService.getScriptCache().remove(CHAVE_CACHE_PUBLICO);
+  } catch (e) {
+    // ignora
+  }
+}
+
 /** Reescreve a aba "Números" (uma linha por número) para facilitar a apuração. */
 function atualizarAbaNumeros_(ss) {
   const cfg = lerConfig_(ss);
@@ -435,17 +543,43 @@ function comTrava_(fn) {
   try {
     const resultado = fn();
     SpreadsheetApp.flush();
+    limparCachePublico_();
     return resultado;
   } finally {
     trava.releaseLock();
   }
 }
 
+/**
+ * Toda operação de administrador exige a senha da aba Config.
+ * Sem senha configurada (ou curta demais), a administração fica desligada.
+ */
 function validarSenha_(ss, senha) {
   const esperada = lerConfig_(ss).senha;
-  if (esperada && String(senha || '').trim() !== esperada) {
+  if (esperada.length < SENHA_MINIMA) {
+    throw new Error('Administração desativada: defina na aba Config uma SENHA com pelo menos ' +
+      SENHA_MINIMA + ' caracteres.');
+  }
+  if (!iguaisTempoConstante_(String(senha || '').trim(), esperada)) {
+    Utilities.sleep(1500); // atrasa tentativas de adivinhação
     throw new Error('SENHA_INVALIDA');
   }
+}
+
+function iguaisTempoConstante_(a, b) {
+  let dif = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    dif |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return dif === 0;
+}
+
+/** Senha aleatória de 12 caracteres sem símbolos ambíguos. */
+function gerarSenha_() {
+  const alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  let s = '';
+  for (let i = 0; i < 12; i++) s += alfabeto.charAt(inteiroAleatorio_(alfabeto.length));
+  return s;
 }
 
 /**

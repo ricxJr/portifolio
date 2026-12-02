@@ -11,7 +11,8 @@
   var donos = new Map();        // número → venda
   var premiados = new Map();    // número → sorteio
   var selecionados = new Set(); // números escolhidos no cadastro
-  var abaAtual = 'cadastro';
+  var abaAtual = 'conferir';
+  var INTERVALO_ATUALIZACAO = 15000;
   var ocupado = false;
   var ultimoCarregamento = 0;
   var destaqueNumero = null;
@@ -36,11 +37,12 @@
     });
   }
 
+  function ehAdmin() { return !!(estado && estado.admin && senha); }
+
   function tratarErro(e) {
     if (e && e.message === 'SENHA_INVALIDA') {
-      senha = '';
-      gravarSessao(CHAVE_SENHA, '');
-      mostrarSenha(true);
+      toast('Senha do administrador inválida ou alterada. Entre novamente.', 'erro');
+      sair();
       return;
     }
     toast(e && e.message ? e.message : 'Erro inesperado.', 'erro');
@@ -51,37 +53,80 @@
    * ================================================================ */
   function iniciar() {
     ligarEventos();
-    chamar('precisaSenha')
-      .then(function (r) {
-        if (r.exigeSenha && !senha) { mostrarSenha(false); return; }
-        return carregar();
+    carregar()
+      .catch(function (e) {
+        // Sessão de admin com senha antiga: volta para o modo público.
+        if (e && e.message === 'SENHA_INVALIDA' && senha) { senha = ''; gravarSessao(CHAVE_SENHA, ''); return carregar(); }
+        throw e;
+      })
+      .then(function () {
+        $('#carregando').hidden = true;
+        $('#app').hidden = false;
+        trocarAba(ehAdmin() ? 'cadastro' : 'conferir', true);
+        setInterval(atualizacaoAutomatica, INTERVALO_ATUALIZACAO);
       })
       .catch(falhaInicial);
   }
 
   function falhaInicial(e) {
-    if (e && e.message === 'SENHA_INVALIDA') { tratarErro(e); return; }
     $('#carregando').hidden = false;
+    $('#app').hidden = true;
     $('#carregando').querySelector('.spinner').hidden = true;
     $('#carregando').querySelector('p').textContent = 'Não foi possível carregar: ' + (e && e.message ? e.message : e);
   }
 
+  /** Admin recebe o estado completo; visitantes, a visão pública (sem dados pessoais). */
   function carregar() {
-    return chamar('obterEstado', senha).then(function (novo) {
-      aplicarEstado(novo);
-      $('#carregando').hidden = true;
-      $('#tela-senha').hidden = true;
-      $('#app').hidden = false;
+    var req = senha ? chamar('obterEstado', senha) : chamar('obterEstadoPublico');
+    return req.then(aplicarEstado);
+  }
+
+  function atualizacaoAutomatica() {
+    if (ocupado || document.hidden || !$('#dialogo').hidden) return;
+    carregar().catch(function () { /* tenta de novo no próximo ciclo */ });
+  }
+
+  function entrar() { entrarComErro('').finally(function () { bloquear(false); }); }
+
+  function entrarComErro(msg) {
+    return pedirSenha(msg).then(function (valor) {
+      if (!valor) return;
+      bloquear(true);
+      return chamar('entrarAdmin', valor)
+        .then(function (novo) {
+          senha = valor;
+          gravarSessao(CHAVE_SENHA, senha);
+          aplicarEstado(novo);
+          trocarAba('cadastro', true);
+          toast('Modo administrador ativado.', 'ok');
+        })
+        .catch(function (e) {
+          bloquear(false);
+          if (e.message === 'SENHA_INVALIDA') return entrarComErro('Senha incorreta.');
+          toast(e.message, 'erro');
+        });
     });
   }
 
-  function mostrarSenha(erro) {
-    $('#carregando').hidden = true;
-    $('#app').hidden = true;
-    $('#tela-senha').hidden = false;
-    $('#erro-senha').hidden = !erro;
-    $('#campo-senha').value = '';
-    $('#campo-senha').focus();
+  function pedirSenha(erro) {
+    return confirmar({
+      titulo: 'Área do administrador',
+      html: 'Somente o administrador da rifa pode vender números e realizar o sorteio.',
+      ok: 'Entrar',
+      senha: true,
+      erro: erro,
+    });
+  }
+
+  function sair() {
+    senha = '';
+    gravarSessao(CHAVE_SENHA, '');
+    selecionados.clear();
+    if (estado) estado.admin = false;
+    document.body.classList.remove('admin');
+    carregar()
+      .then(function () { trocarAba(abaAtual === 'cadastro' ? 'conferir' : abaAtual, true); })
+      .catch(function (e) { toast(e.message, 'erro'); });
   }
 
   function aplicarEstado(novo) {
@@ -98,6 +143,8 @@
       if (donos.has(n) || n > estado.config.totalNumeros) { selecionados.delete(n); removidos++; }
     });
 
+    document.body.classList.toggle('admin', ehAdmin());
+    $('#campo-busca').placeholder = ehAdmin() ? 'Buscar por nome, telefone ou número' : 'Buscar por nome ou número';
     renderizarTudo();
     if (removidos) sincronizarCampoNumeros();
   }
@@ -110,6 +157,24 @@
     renderizarCadastro();
     renderizarConferir();
     renderizarSorteio();
+    renderizarAuditoria();
+  }
+
+  function renderizarAuditoria() {
+    var c = estado.config;
+    ['#link-codigo', '#link-rodape'].forEach(function (s) { $(s).href = c.urlCodigo; });
+    $('#versao-app').textContent = c.versao;
+    $('#versao-rodape').textContent = c.versao;
+    $('#atualizado-em').textContent = 'Atualizado às ' +
+      new Date(estado.atualizadoEm).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    var h = (estado.historico || []).slice().reverse();
+    $('#lista-historico').innerHTML = h.length
+      ? h.map(function (ev) {
+          var reinicio = ev.acao !== 'SORTEIO';
+          return '<li class="' + (reinicio ? 'reinicio' : '') + '"><span class="quando">' + formatarData(ev.dataHora) +
+            '</span><b>' + (reinicio ? '⚠️ Sorteios reiniciados' : '🎲 Sorteio') + '</b> — ' + esc(ev.detalhes) + '</li>';
+        }).join('')
+      : '<li class="vazio">Nenhum sorteio realizado ainda.</li>';
   }
 
   function renderizarCabecalho() {
@@ -220,7 +285,7 @@
     var termo = $('#campo-busca').value.trim();
     var termoNorm = normalizar(termo);
     var soDigitos = /^\d+$/.test(termo);
-    var encerrado = vendasEncerradas();
+    var encerrado = vendasEncerradas() || !ehAdmin();
     var valor = estado.config.valorNumero;
 
     var vendas = estado.vendas.filter(function (v) {
@@ -293,7 +358,7 @@
       $('#sorteio-rotulo').textContent = 'Próximo prêmio · ' + (proximo + 1) + 'º de ' + premios.length;
       $('#sorteio-premio').textContent = premios[proximo];
       btn.textContent = 'Sortear ' + (proximo + 1) + 'º prêmio';
-      btn.disabled = pool.length === 0 || ocupado;
+      btn.disabled = pool.length === 0 || ocupado || !ehAdmin();
       $('#sorteio-info').textContent = pool.length
         ? 'Concorrem ' + pool.length + (pool.length === 1 ? ' número vendido.' : ' números vendidos.')
         : 'Nenhum número vendido disponível para sortear.';
@@ -412,6 +477,7 @@
     renderizarCadastro();
     renderizarConferir();
     renderizarSorteio(true);
+    renderizarAuditoria();
   }
 
   /** Animação puramente visual: o resultado vem do servidor. */
@@ -505,16 +571,17 @@
     );
   }
 
-  function trocarAba(nome) {
+  function trocarAba(nome, semRecarregar) {
+    if (nome === 'cadastro' && !ehAdmin()) nome = 'conferir';
     abaAtual = nome;
     document.querySelectorAll('.aba').forEach(function (b) {
       var ativa = b.dataset.aba === nome;
       b.classList.toggle('ativa', ativa);
       b.setAttribute('aria-selected', ativa);
     });
-    ['cadastro', 'conferir', 'sorteio'].forEach(function (p) { $('#painel-' + p).hidden = p !== nome; });
+    ['cadastro', 'conferir', 'sorteio', 'auditoria'].forEach(function (p) { $('#painel-' + p).hidden = p !== nome; });
     // Mantém os dados frescos quando várias pessoas usam o app ao mesmo tempo.
-    if (!ocupado && Date.now() - ultimoCarregamento > 15000) carregar().catch(tratarErro);
+    if (!semRecarregar && !ocupado && Date.now() - ultimoCarregamento > INTERVALO_ATUALIZACAO) carregar().catch(tratarErro);
   }
 
   function bloquear(sim) {
@@ -533,13 +600,11 @@
    * Eventos
    * ================================================================ */
   function ligarEventos() {
-    $('#form-senha').addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      senha = $('#campo-senha').value.trim();
-      gravarSessao(CHAVE_SENHA, senha);
-      $('#tela-senha').hidden = true;
-      $('#carregando').hidden = false;
-      carregar().catch(falhaInicial);
+    $('#btn-entrar').addEventListener('click', entrar);
+    $('#btn-sair').addEventListener('click', function () { sair(); toast('Você saiu do modo administrador.', 'ok'); });
+    document.addEventListener('click', function (ev) {
+      var a = ev.target.closest('[data-ir]');
+      if (a) { ev.preventDefault(); trocarAba(a.getAttribute('data-ir')); }
     });
 
     document.querySelectorAll('.aba').forEach(function (b) {
@@ -625,14 +690,21 @@
       $('#dialogo-texto').innerHTML = op.html || '';
       ok.textContent = op.ok || 'Confirmar';
       ok.className = 'btn ' + (op.perigo ? 'btn--perigo' : 'btn--primario');
-      campo.hidden = !op.exigir;
+      var comCampo = !!(op.exigir || op.senha);
+      campo.hidden = !comCampo;
       campo.value = '';
-      campo.placeholder = op.exigir || '';
-      ok.disabled = !!op.exigir;
+      campo.type = op.senha ? 'password' : 'text';
+      campo.autocomplete = op.senha ? 'current-password' : 'off';
+      campo.placeholder = op.senha ? 'Senha' : (op.exigir || '');
+      ok.disabled = comCampo;
+      $('#dialogo-erro').textContent = op.erro || '';
+      $('#dialogo-erro').hidden = !op.erro;
       dialogo.hidden = false;
-      (op.exigir ? campo : ok).focus();
+      (comCampo ? campo : ok).focus();
 
-      function validar() { ok.disabled = campo.value.trim().toUpperCase() !== op.exigir; }
+      function validar() {
+        ok.disabled = op.senha ? !campo.value.trim() : campo.value.trim().toUpperCase() !== op.exigir;
+      }
       function fechar(resposta) {
         dialogo.hidden = true;
         ok.removeEventListener('click', sim);
@@ -642,7 +714,7 @@
         campo.removeEventListener('input', validar);
         resolve(resposta);
       }
-      function sim() { if (!ok.disabled) fechar(true); }
+      function sim() { if (!ok.disabled) fechar(op.senha ? campo.value.trim() : true); }
       function nao() { fechar(false); }
       function teclas(e) {
         if (e.key === 'Escape') nao();
@@ -654,7 +726,7 @@
       cancelar.addEventListener('click', nao);
       dialogo.addEventListener('keydown', teclas);
       dialogo.addEventListener('click', fora);
-      if (op.exigir) campo.addEventListener('input', validar);
+      if (comCampo) campo.addEventListener('input', validar);
     });
   }
 

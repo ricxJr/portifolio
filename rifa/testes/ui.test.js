@@ -36,6 +36,8 @@ async function main() {
   backend.definirConfig('PREMIO_3', 'Cesta de chocolates');
   backend.definirConfig('PREMIO_4', 'Vale-compras R$ 200');
   backend.definirConfig('PREMIO_5', 'Kit churrasco');
+  const SENHA = 'Admin-Rifa-2026';
+  backend.definirConfig('SENHA', SENHA);
 
   const browser = await chromium.launch();
   const erros = [];
@@ -56,6 +58,25 @@ async function main() {
   }
 
   const page = await abrir({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
+
+  // Visitante: abre no modo público
+  assert.equal(await page.isVisible('.aba[data-aba="cadastro"]'), false);
+  assert.equal(await page.isVisible('#painel-conferir'), true);
+  assert.equal(await page.isVisible('#btn-entrar'), true);
+  await page.click('.aba[data-aba="sorteio"]');
+  assert.equal(await page.isVisible('#btn-sortear'), false);
+  assert.equal(await page.isVisible('#btn-reiniciar'), false);
+  await shot(page, '0-publico');
+
+  // Login: senha errada, depois certa
+  await page.click('#btn-entrar');
+  await page.fill('#dialogo-campo', 'errada');
+  await page.click('#dialogo-ok');
+  await page.waitForSelector('#dialogo-erro:not([hidden])');
+  await page.fill('#dialogo-campo', SENHA);
+  await page.click('#dialogo-ok');
+  await page.waitForSelector('body.admin');
+  assert.equal(await page.isVisible('#painel-cadastro'), true);
   assert.equal(await page.locator('#grade-cadastro .num').count(), 200);
   assert.equal(await page.textContent('#titulo-rifa'), 'Rifa da Festa Junina');
 
@@ -67,7 +88,7 @@ async function main() {
   await page.click('#btn-registrar');
   await page.click('#dialogo-ok');
   await page.waitForSelector('.toast--ok');
-  assert.equal(backend.obterEstado('').vendas.length, 1);
+  assert.equal(backend.obterEstado(SENHA).vendas.length, 1);
   assert.equal(await page.getAttribute('#grade-cadastro .num[data-n="42"]', 'disabled'), '');
 
   // Venda 2: digitando faixa + número já vendido (deve avisar e ignorar)
@@ -95,9 +116,9 @@ async function main() {
   // Conflito: outro vendedor vende o 150 por fora; esta tela tenta vender o 150
   await page.fill('#campo-comprador', 'Carlos');
   await page.click('#grade-cadastro .num[data-n="150"]').catch(() => {});
-  const livre150 = !backend.obterEstado('').vendas.some((v) => v.numeros.includes(150));
+  const livre150 = !backend.obterEstado(SENHA).vendas.some((v) => v.numeros.includes(150));
   if (livre150) {
-    backend.registrarVenda('', { comprador: 'Outro vendedor', numeros: [150] });
+    backend.registrarVenda(SENHA, { comprador: 'Outro vendedor', numeros: [150] });
     await page.click('#btn-registrar');
     await page.click('#dialogo-ok');
     await page.waitForSelector('.toast--erro');
@@ -118,7 +139,7 @@ async function main() {
   await shot(page, '2-conferir');
 
   // Excluir venda do João
-  const qtdAntes = backend.obterEstado('').vendas.length;
+  const qtdAntes = backend.obterEstado(SENHA).vendas.length;
   await page.fill('#campo-busca', 'João');
   await page.click('.venda [data-excluir]');
   await page.click('#dialogo-ok');
@@ -126,14 +147,14 @@ async function main() {
 
   // Sorteio
   await page.click('.aba[data-aba="sorteio"]');
-  const vendidos = new Set(backend.obterEstado('').vendas.flatMap((v) => v.numeros));
+  const vendidos = new Set(backend.obterEstado(SENHA).vendas.flatMap((v) => v.numeros));
   for (let i = 1; i <= 5; i++) {
     await page.click('#btn-sortear');
     await page.click('#dialogo-ok');
     await page.waitForFunction((i) => document.querySelectorAll('.premio.feito').length === i, i, { timeout: 10000 });
     await page.waitForSelector('#display.revelado');
     await page.waitForFunction(() => !document.querySelector('#display').classList.contains('girando'));
-    const s = backend.obterEstado('').sorteios[i - 1];
+    const s = backend.obterEstado(SENHA).sorteios[i - 1];
     assert.ok(vendidos.has(s.numero));
     assert.equal(Number(await page.textContent('#display-numero')), s.numero);
     if (i === 2) await shot(page, '3-sorteio');
@@ -154,7 +175,7 @@ async function main() {
   await page.fill('#dialogo-campo', 'reiniciar');
   await page.click('#dialogo-ok');
   await page.waitForFunction(() => document.querySelectorAll('.premio.feito').length === 0);
-  assert.equal(backend.obterEstado('').sorteios.length, 0);
+  assert.equal(backend.obterEstado(SENHA).sorteios.length, 0);
 
   // Celular
   const cel = await abrir({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
@@ -162,20 +183,31 @@ async function main() {
   assert.ok(larguras[0] <= larguras[1], 'rolagem horizontal no celular: ' + larguras);
   await shot(cel, '5-celular');
 
-  // Senha
-  backend.definirConfig('SENHA', 'abc123');
-  const ctx = await browser.newContext();
-  const p2 = await ctx.newPage();
-  await p2.route(/fonts\.(googleapis|gstatic)/, (r) => r.abort());
-  await p2.exposeFunction('__gas', (fn, args) => { try { return { valor: backend[fn](...args) }; } catch (e) { return { erro: e.message }; } });
-  await p2.setContent(renderizarIndex());
-  await p2.waitForSelector('#tela-senha:not([hidden])');
-  await p2.fill('#campo-senha', 'errada');
-  await p2.click('#form-senha button');
-  await p2.waitForSelector('#erro-senha:not([hidden])');
-  await p2.fill('#campo-senha', 'abc123');
-  await p2.click('#form-senha button');
-  await p2.waitForSelector('#app:not([hidden])');
+  // Visitante depois do sorteio: vê resultados, histórico e link do código, sem dados pessoais
+  backend.sortear(SENHA);
+  const pub = await abrir({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
+  const p2 = pub;
+  const corpo = await pub.textContent('body');
+  assert.ok(!corpo.includes('99999-1111'), 'telefone visível ao público');
+  assert.ok(!corpo.includes('Souza'), 'sobrenome visível ao público');
+  assert.ok(corpo.includes('Maria S.'));
+  await pub.click('.aba[data-aba="sorteio"]');
+  assert.equal(await pub.locator('.premio.feito').count(), 1);
+  await pub.click('.aba[data-aba="auditoria"]');
+  assert.equal(await pub.getAttribute('#link-codigo', 'href'), 'https://github.com/ricxJr/rifa');
+  assert.equal(await pub.locator('#lista-historico li').count(), 7); // 5 sorteios + reinício + 1 sorteio
+  assert.equal(await pub.locator('#lista-historico li.reinicio').count(), 1);
+  await shot(pub, '6-publico-auditoria');
+
+  // Atualização automática: admin sorteia, visitante vê sem recarregar
+  await pub.click('.aba[data-aba="sorteio"]');
+  backend.sortear(SENHA);
+  await pub.waitForFunction(() => document.querySelectorAll('.premio.feito').length === 2, null, { timeout: 25000 });
+
+  // Admin sai
+  await page.click('#btn-sair');
+  await page.waitForFunction(() => !document.body.classList.contains('admin'));
+  assert.equal(await page.isVisible('.aba[data-aba="cadastro"]'), false);
 
   // Utilitários do cliente
   const r = await p2.evaluate(() => [window.__rifa.interpretarNumeros('5 - 3, 10;x 0 201', 200), window.__rifa.compactar([1, 2, 3, 5, 7, 8])]);

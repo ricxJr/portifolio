@@ -94,6 +94,7 @@ function carregarBackend(opcoes = {}) {
   const ss = criarPlanilha();
   const props = {};
   let travado = false;
+  const cache = new Map();
   const contexto = {
     console,
     Logger: { log() {} },
@@ -115,7 +116,14 @@ function carregarBackend(opcoes = {}) {
         releaseLock() { travado = false; },
       }),
     },
-    Utilities: { getUuid: opcoes.getUuid || (() => crypto.randomUUID()) },
+    Utilities: { getUuid: opcoes.getUuid || (() => crypto.randomUUID()), sleep() {} },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (k) => (cache.has(k) ? cache.get(k) : null),
+        put: (k, v) => { cache.set(k, v); },
+        remove: (k) => { cache.delete(k); },
+      }),
+    },
     Session: { getActiveUser: () => ({ getEmail: () => 'teste@exemplo.com' }) },
     HtmlService: {},
   };
@@ -124,7 +132,7 @@ function carregarBackend(opcoes = {}) {
   vm.runInContext(codigo, contexto, { filename: 'Codigo.gs' });
   // Converte resultado para JSON puro, como faz o google.script.run.
   const api = {};
-  ['precisaSenha', 'obterEstado', 'registrarVenda', 'excluirVenda', 'sortear', 'reiniciarSorteios', 'prepararPlanilha']
+  ['obterEstadoPublico', 'entrarAdmin', 'obterEstado', 'registrarVenda', 'excluirVenda', 'sortear', 'reiniciarSorteios', 'prepararPlanilha']
     .forEach((fn) => {
       api[fn] = (...args) => {
         const r = contexto[fn](...JSON.parse(JSON.stringify(args)));
@@ -133,11 +141,13 @@ function carregarBackend(opcoes = {}) {
     });
   api._ss = ss;
   api._ctx = contexto;
+  api._cache = cache;
   api.definirConfig = (chave, valor) => {
     const aba = ss.getSheetByName('Config');
     const linha = aba._linhas.findIndex((l) => l && l[0] === chave);
     if (linha >= 0) aba._linhas[linha][1] = valor;
     else aba._linhas.push([chave, valor, '']);
+    cache.clear(); // na vida real o cache expira em 10 s
   };
   return api;
 }
