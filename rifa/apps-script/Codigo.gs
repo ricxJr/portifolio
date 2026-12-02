@@ -2,15 +2,18 @@
  * Rifa — backend em Google Apps Script.
  *
  * A planilha Google é o banco de dados:
- *   Config    → parâmetros da rifa (nome, total de números, valor, prêmios, senha)
+ *   Config    → parâmetros da rifa (nome, total de números, valor, prêmios)
+ *   Administradores → e-mails que podem administrar (DONO ou ADMIN)
  *   Vendas    → uma linha por venda (comprador + números comprados)
  *   Números   → visão de apuração, uma linha por número (gerada automaticamente)
  *   Sorteios  → resultado de cada prêmio sorteado
  *   Auditoria → histórico de todas as operações
  *
  * Acesso:
- *   - Público (sem senha): vê números vendidos, nomes abreviados, resultados e histórico.
- *   - Administrador (SENHA da aba Config): vende, exclui e sorteia.
+ *   - Público (sem login): vê números vendidos, nomes abreviados, resultados e histórico.
+ *   - Administrador: entra com o e-mail + código de 6 dígitos enviado para esse e-mail.
+ *     Só e-mails da aba Administradores entram. Vende, exclui e sorteia.
+ *   - Dono: além disso, cadastra e remove administradores.
  *
  * Toda operação de escrita roda sob LockService, então dois vendedores
  * usando o app ao mesmo tempo nunca vendem o mesmo número.
@@ -19,13 +22,19 @@
  */
 
 const LIMITE_NUMEROS = 10000;
-const SENHA_MINIMA = 8;
-const VERSAO = '1.1.0';
+const VERSAO = '1.2.0';
+const SESSAO_SEGUNDOS = 6 * 60 * 60;   // login vale 6 h
+const CODIGO_SEGUNDOS = 10 * 60;       // código de e-mail vale 10 min
+const CODIGO_TENTATIVAS = 5;
+const ENVIO_INTERVALO_SEGUNDOS = 60;   // 1 código por minuto por e-mail
+const ENVIOS_POR_HORA = 30;            // proteção da cota de e-mails
+const PAPEL = { DONO: 'DONO', ADMIN: 'ADMIN' };
 const URL_CODIGO_PADRAO = 'https://github.com/ricxJr/rifa';
 const CHAVE_CACHE_PUBLICO = 'estadoPublico';
 
 const ABA = {
   CONFIG: 'Config',
+  ADMINS: 'Administradores',
   VENDAS: 'Vendas',
   NUMEROS: 'Números',
   SORTEIOS: 'Sorteios',
@@ -34,6 +43,7 @@ const ABA = {
 
 const CABECALHOS = {
   Config: ['Chave', 'Valor', 'Descrição'],
+  Administradores: ['E-mail', 'Papel', 'Adicionado por', 'Data/hora'],
   Vendas: ['ID', 'Data/hora', 'Comprador', 'Telefone', 'Números', 'Qtd', 'Valor (R$)', 'Observação'],
   'Números': ['Número', 'Situação', 'Comprador', 'Telefone', 'ID venda', 'Prêmio'],
   Sorteios: ['Ordem', 'Prêmio', 'Número', 'Comprador', 'Telefone', 'ID venda', 'Data/hora', 'Números concorrendo'],
@@ -44,7 +54,6 @@ const CONFIG_PADRAO = [
   ['NOME_RIFA', 'Rifa Solidária', 'Nome exibido no app'],
   ['TOTAL_NUMEROS', 200, 'Quantidade de números (de 1 até este valor)'],
   ['VALOR_NUMERO', 10, 'Valor de cada número em R$ (0 = não exibir valores)'],
-  ['SENHA', '', 'Senha do administrador (mínimo 8 caracteres). Gerada automaticamente se vazia.'],
   ['URL_CODIGO', URL_CODIGO_PADRAO, 'Link público do código-fonte (auditoria)'],
   ['PREMIO_1', '1º prêmio', 'Descrição do 1º prêmio'],
   ['PREMIO_2', '2º prêmio', 'Descrição do 2º prêmio'],
@@ -85,11 +94,13 @@ function prepararPlanilha() {
   garantirEstrutura_(ss);
   atualizarAbaNumeros_(ss);
   let msg = 'Planilha pronta. Ajuste a aba "Config" e publique o app (Implantar → Nova implantação → App da Web).';
-  if (lerConfig_(ss).senha.length < SENHA_MINIMA) {
-    const nova = gerarSenha_();
-    definirConfig_(ss, 'SENHA', nova);
-    msg += '\n\nSenha do administrador gerada: ' + nova + '\n(fica na aba Config, linha SENHA; não compartilhe a planilha.)';
+  // Quem roda esta função (o dono da planilha) vira o DONO da rifa.
+  const dono = normalizarEmail_(Session.getEffectiveUser().getEmail());
+  if (dono && !lerAdmins_(ss).some((a) => a.papel === PAPEL.DONO)) {
+    gravarAdmin_(ss, dono, PAPEL.DONO, '(instalação)');
   }
+  const donoAtual = lerAdmins_(ss).find((a) => a.papel === PAPEL.DONO);
+  msg += '\n\nDono da rifa: ' + (donoAtual ? donoAtual.email : '(nenhum — rode de novo logado na conta do dono)');
   limparCachePublico_();
   try {
     SpreadsheetApp.getUi().alert(msg);
@@ -107,7 +118,7 @@ function atualizarApuracao() {
 /* ------------------------------------------------------------------ */
 
 /**
- * Visão PÚBLICA (sem senha): números vendidos, nomes abreviados, resultados e histórico
+ * Visão PÚBLICA (sem login): números vendidos, nomes abreviados, resultados e histórico
  * do sorteio. Nunca inclui telefone, observação ou nome completo.
  * Fica em cache por alguns segundos para aguentar muitos visitantes.
  */
@@ -127,27 +138,123 @@ function obterEstadoPublico() {
   return publico;
 }
 
-/** Login do administrador: valida a senha e devolve o estado completo. */
-function entrarAdmin(senha) {
-  return obterEstado(senha);
-}
-
-function obterEstado(senha) {
+/**
+ * Login, passo 1: envia um código de 6 dígitos para o e-mail, SE ele for administrador.
+ * A resposta é sempre a mesma, para não revelar quem é administrador.
+ */
+function solicitarCodigo(email) {
+  email = normalizarEmail_(email);
+  if (!emailValido_(email)) throw new Error('Informe um e-mail válido.');
   const ss = planilha_();
   garantirEstrutura_(ss);
-  validarSenha_(ss, senha);
-  return montarEstado_(ss);
+  const cache = CacheService.getScriptCache();
+  const resposta = { enviado: true, mensagem: 'Se este e-mail for de um administrador, o código chega em instantes. Confira também o spam.' };
+
+  if (!buscarAdmin_(ss, email)) return resposta;
+  if (cache.get('envio:' + email)) {
+    throw new Error('Aguarde 1 minuto para pedir um novo código.');
+  }
+  const envios = Number(cache.get('envios-hora') || 0);
+  if (envios >= ENVIOS_POR_HORA) throw new Error('Muitos códigos pedidos. Tente novamente mais tarde.');
+
+  const codigo = String(inteiroAleatorio_(1000000)).padStart(6, '0');
+  cache.put('codigo:' + email, JSON.stringify({ codigo: codigo, tentativas: 0 }), CODIGO_SEGUNDOS);
+  cache.put('envio:' + email, '1', ENVIO_INTERVALO_SEGUNDOS);
+  cache.put('envios-hora', String(envios + 1), 3600);
+
+  const nome = lerConfig_(ss).nome;
+  MailApp.sendEmail({
+    to: email,
+    subject: codigo + ' é o seu código de acesso — ' + nome,
+    body: 'Seu código para entrar como administrador em "' + nome + '" é:\n\n    ' + codigo +
+      '\n\nEle vale por 10 minutos. Se você não pediu este código, ignore este e-mail.',
+    name: nome,
+  });
+  return resposta;
 }
 
-/**
- * @param {string} senha
- * @param {{comprador:string, telefone?:string, observacao?:string, numeros:Array<number|string>}} dados
- */
-function registrarVenda(senha, dados) {
+/** Login, passo 2: confere o código e devolve um token de sessão + estado completo. */
+function confirmarCodigo(email, codigo) {
+  email = normalizarEmail_(email);
+  codigo = String(codigo || '').replace(/\D/g, '');
+  const ss = planilha_();
+  garantirEstrutura_(ss);
+  const cache = CacheService.getScriptCache();
+  const chave = 'codigo:' + email;
+  const salvo = cache.get(chave);
+  if (!salvo) throw new Error('Código expirado ou não solicitado. Peça um novo código.');
+
+  const dados = JSON.parse(salvo);
+  if (!iguaisTempoConstante_(codigo, dados.codigo)) {
+    dados.tentativas++;
+    Utilities.sleep(1000);
+    if (dados.tentativas >= CODIGO_TENTATIVAS) {
+      cache.remove(chave);
+      throw new Error('Código incorreto. Tentativas esgotadas: peça um novo código.');
+    }
+    cache.put(chave, JSON.stringify(dados), CODIGO_SEGUNDOS);
+    throw new Error('Código incorreto. Restam ' + (CODIGO_TENTATIVAS - dados.tentativas) + ' tentativa(s).');
+  }
+  cache.remove(chave);
+  const admin = buscarAdmin_(ss, email);
+  if (!admin) throw new Error('Este e-mail não é mais administrador.');
+
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  cache.put('sessao:' + token, email, SESSAO_SEGUNDOS);
+  auditar_(ss, 'LOGIN', email, email);
+  return { token: token, estado: montarEstado_(ss, admin) };
+}
+
+function sair(token) {
+  if (token) CacheService.getScriptCache().remove('sessao:' + String(token));
+  return true;
+}
+
+/** Dono: cadastra um novo administrador. */
+function adicionarAdmin(token, email) {
   return comTrava_(() => {
     const ss = planilha_();
     garantirEstrutura_(ss);
-    validarSenha_(ss, senha);
+    const eu = exigirDono_(ss, token);
+    email = normalizarEmail_(email);
+    if (!emailValido_(email)) throw new Error('Informe um e-mail válido.');
+    if (buscarAdmin_(ss, email)) throw new Error('Este e-mail já é administrador.');
+    gravarAdmin_(ss, email, PAPEL.ADMIN, eu.email);
+    auditar_(ss, 'ADMIN ADICIONADO', email, eu.email);
+    return montarEstado_(ss, eu);
+  });
+}
+
+/** Dono: remove um administrador (o acesso dele acaba na hora). */
+function removerAdmin(token, email) {
+  return comTrava_(() => {
+    const ss = planilha_();
+    garantirEstrutura_(ss);
+    const eu = exigirDono_(ss, token);
+    const alvo = buscarAdmin_(ss, email);
+    if (!alvo) throw new Error('Administrador não encontrado.');
+    if (alvo.papel === PAPEL.DONO) throw new Error('O dono não pode ser removido.');
+    ss.getSheetByName(ABA.ADMINS).deleteRow(alvo.linha);
+    auditar_(ss, 'ADMIN REMOVIDO', alvo.email, eu.email);
+    return montarEstado_(ss, eu);
+  });
+}
+
+function obterEstado(token) {
+  const ss = planilha_();
+  garantirEstrutura_(ss);
+  return montarEstado_(ss, exigirAdmin_(ss, token));
+}
+
+/**
+ * @param {string} token
+ * @param {{comprador:string, telefone?:string, observacao?:string, numeros:Array<number|string>}} dados
+ */
+function registrarVenda(token, dados) {
+  return comTrava_(() => {
+    const ss = planilha_();
+    garantirEstrutura_(ss);
+    const admin = exigirAdmin_(ss, token);
     dados = dados || {};
 
     const cfg = lerConfig_(ss);
@@ -185,16 +292,16 @@ function registrarVenda(senha, dados) {
     ]]);
 
     atualizarAbaNumeros_(ss);
-    auditar_(ss, 'VENDA', id + ' — ' + comprador + ' — ' + numeros.join(', '));
-    return montarEstado_(ss);
+    auditar_(ss, 'VENDA', id + ' — ' + comprador + ' — ' + numeros.join(', '), admin.email);
+    return montarEstado_(ss, admin);
   });
 }
 
-function excluirVenda(senha, id) {
+function excluirVenda(token, id) {
   return comTrava_(() => {
     const ss = planilha_();
     garantirEstrutura_(ss);
-    validarSenha_(ss, senha);
+    const admin = exigirAdmin_(ss, token);
 
     if (lerSorteios_(ss).length) {
       throw new Error('Não é possível excluir vendas depois que o sorteio começou.');
@@ -204,8 +311,8 @@ function excluirVenda(senha, id) {
 
     ss.getSheetByName(ABA.VENDAS).deleteRow(venda.linha);
     atualizarAbaNumeros_(ss);
-    auditar_(ss, 'EXCLUSÃO', venda.id + ' — ' + venda.comprador + ' — ' + venda.numeros.join(', '));
-    return montarEstado_(ss);
+    auditar_(ss, 'EXCLUSÃO', venda.id + ' — ' + venda.comprador + ' — ' + venda.numeros.join(', '), admin.email);
+    return montarEstado_(ss, admin);
   });
 }
 
@@ -214,11 +321,11 @@ function excluirVenda(senha, id) {
  * Usa fonte criptográfica (UUID v4 → SecureRandom) com amostragem por rejeição,
  * garantindo a mesma probabilidade para todos os números concorrentes.
  */
-function sortear(senha) {
+function sortear(token) {
   return comTrava_(() => {
     const ss = planilha_();
     garantirEstrutura_(ss);
-    validarSenha_(ss, senha);
+    const admin = exigirAdmin_(ss, token);
 
     const cfg = lerConfig_(ss);
     const sorteios = lerSorteios_(ss);
@@ -259,7 +366,7 @@ function sortear(senha) {
 
     atualizarAbaNumeros_(ss);
     auditar_(ss, 'SORTEIO', ordem + 'º prêmio (' + premio + ') → nº ' + escolhido.numero +
-      ' entre ' + concorrentes.length + ' números');
+      ' entre ' + concorrentes.length + ' números', admin.email);
 
     return {
       resultado: {
@@ -270,26 +377,26 @@ function sortear(senha) {
         telefone: escolhido.venda.telefone,
         concorrentes: concorrentes.length,
       },
-      estado: montarEstado_(ss),
+      estado: montarEstado_(ss, admin),
     };
   });
 }
 
 /** Apaga os resultados dos sorteios (fica registrado na Auditoria). */
-function reiniciarSorteios(senha) {
+function reiniciarSorteios(token) {
   return comTrava_(() => {
     const ss = planilha_();
     garantirEstrutura_(ss);
-    validarSenha_(ss, senha);
+    const admin = exigirAdmin_(ss, token);
 
     const sorteios = lerSorteios_(ss);
     if (sorteios.length) {
       const aba = ss.getSheetByName(ABA.SORTEIOS);
       aba.getRange(2, 1, aba.getLastRow() - 1, CABECALHOS.Sorteios.length).clearContent();
-      auditar_(ss, 'REINÍCIO DOS SORTEIOS', sorteios.map((s) => s.premio + ': nº ' + s.numero).join(' | '));
+      auditar_(ss, 'REINÍCIO DOS SORTEIOS', sorteios.map((s) => s.premio + ': nº ' + s.numero).join(' | '), admin.email);
     }
     atualizarAbaNumeros_(ss);
-    return montarEstado_(ss);
+    return montarEstado_(ss, admin);
   });
 }
 
@@ -297,9 +404,13 @@ function reiniciarSorteios(senha) {
 /* Leitura                                                             */
 /* ------------------------------------------------------------------ */
 
-function montarEstado_(ss) {
+function montarEstado_(ss, admin) {
   const cfg = lerConfig_(ss);
   return {
+    usuario: { email: admin.email, papel: admin.papel },
+    administradores: admin.papel === PAPEL.DONO
+      ? lerAdmins_(ss).map((a) => ({ email: a.email, papel: a.papel, adicionadoPor: a.adicionadoPor, dataHora: a.dataHora }))
+      : [],
     config: {
       nome: cfg.nome,
       totalNumeros: cfg.totalNumeros,
@@ -394,7 +505,6 @@ function lerConfig_(ss) {
     nome: String(mapa.NOME_RIFA || 'Rifa').trim(),
     totalNumeros: total >= 1 && total <= LIMITE_NUMEROS ? total : 200,
     valorNumero: isFinite(valor) && valor > 0 ? Math.round(valor * 100) / 100 : 0,
-    senha: String(mapa.SENHA === undefined ? '' : mapa.SENHA).trim(),
     urlCodigo: /^https:\/\//.test(String(mapa.URL_CODIGO || '')) ? String(mapa.URL_CODIGO).trim() : URL_CODIGO_PADRAO,
     premios: premios.length ? premios : ['Prêmio único'],
   };
@@ -469,14 +579,6 @@ function garantirEstrutura_(ss) {
   });
 }
 
-function definirConfig_(ss, chave, valor) {
-  const aba = ss.getSheetByName(ABA.CONFIG);
-  const linhas = linhasDados_(aba, 1);
-  const i = linhas.findIndex((l) => String(l[0]).trim().toUpperCase() === chave);
-  const linha = i >= 0 ? i + 2 : aba.getLastRow() + 1;
-  aba.getRange(linha, 1, 1, 2).setValues([[chave, valor]]);
-}
-
 function limparCachePublico_() {
   try {
     CacheService.getScriptCache().remove(CHAVE_CACHE_PUBLICO);
@@ -511,16 +613,61 @@ function atualizarAbaNumeros_(ss) {
   aba.getRange(2, 1, linhas.length, CABECALHOS['Números'].length).setValues(linhas);
 }
 
-function auditar_(ss, acao, detalhes) {
-  let usuario = '';
-  try {
-    usuario = Session.getActiveUser().getEmail();
-  } catch (e) {
-    usuario = '';
-  }
+function auditar_(ss, acao, detalhes, usuario) {
   const aba = ss.getSheetByName(ABA.AUDITORIA);
   aba.getRange(aba.getLastRow() + 1, 1, 1, 4)
-    .setValues([[new Date(), usuario || '(app)', acao, protegerCelula_(detalhes)]]);
+    .setValues([[new Date(), usuario || '(sistema)', acao, protegerCelula_(detalhes)]]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Administradores e sessões                                           */
+/* ------------------------------------------------------------------ */
+
+function lerAdmins_(ss) {
+  return linhasDados_(ss.getSheetByName(ABA.ADMINS), 4)
+    .map((l, i) => ({
+      linha: i + 2,
+      email: normalizarEmail_(l[0]),
+      papel: String(l[1]).trim().toUpperCase() === PAPEL.DONO ? PAPEL.DONO : PAPEL.ADMIN,
+      adicionadoPor: textoCelula_(l[2]),
+      dataHora: paraIso_(l[3]),
+    }))
+    .filter((a) => a.email);
+}
+
+function buscarAdmin_(ss, email) {
+  email = normalizarEmail_(email);
+  return email ? lerAdmins_(ss).find((a) => a.email === email) || null : null;
+}
+
+function gravarAdmin_(ss, email, papel, por) {
+  const aba = ss.getSheetByName(ABA.ADMINS);
+  aba.getRange(aba.getLastRow() + 1, 1, 1, 4).setValues([[email, papel, protegerCelula_(por), new Date()]]);
+}
+
+/**
+ * Toda operação de administrador exige um token de sessão válido E que o e-mail
+ * continue na aba Administradores (remover alguém corta o acesso na hora).
+ */
+function exigirAdmin_(ss, token) {
+  const email = token ? CacheService.getScriptCache().get('sessao:' + String(token)) : null;
+  const admin = email ? buscarAdmin_(ss, email) : null;
+  if (!admin) throw new Error('SESSAO_INVALIDA');
+  return admin;
+}
+
+function exigirDono_(ss, token) {
+  const admin = exigirAdmin_(ss, token);
+  if (admin.papel !== PAPEL.DONO) throw new Error('Só o dono da rifa pode gerenciar administradores.');
+  return admin;
+}
+
+function normalizarEmail_(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function emailValido_(email) {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 /* ------------------------------------------------------------------ */
@@ -550,22 +697,6 @@ function comTrava_(fn) {
   }
 }
 
-/**
- * Toda operação de administrador exige a senha da aba Config.
- * Sem senha configurada (ou curta demais), a administração fica desligada.
- */
-function validarSenha_(ss, senha) {
-  const esperada = lerConfig_(ss).senha;
-  if (esperada.length < SENHA_MINIMA) {
-    throw new Error('Administração desativada: defina na aba Config uma SENHA com pelo menos ' +
-      SENHA_MINIMA + ' caracteres.');
-  }
-  if (!iguaisTempoConstante_(String(senha || '').trim(), esperada)) {
-    Utilities.sleep(1500); // atrasa tentativas de adivinhação
-    throw new Error('SENHA_INVALIDA');
-  }
-}
-
 function iguaisTempoConstante_(a, b) {
   let dif = a.length ^ b.length;
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -574,13 +705,6 @@ function iguaisTempoConstante_(a, b) {
   return dif === 0;
 }
 
-/** Senha aleatória de 12 caracteres sem símbolos ambíguos. */
-function gerarSenha_() {
-  const alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
-  let s = '';
-  for (let i = 0; i < 12; i++) s += alfabeto.charAt(inteiroAleatorio_(alfabeto.length));
-  return s;
-}
 
 /**
  * Inteiro uniforme em [0, max) usando 48 bits aleatórios de um UUID v4

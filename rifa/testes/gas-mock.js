@@ -95,6 +95,7 @@ function carregarBackend(opcoes = {}) {
   const props = {};
   let travado = false;
   const cache = new Map();
+  const emails = [];
   const contexto = {
     console,
     Logger: { log() {} },
@@ -124,7 +125,11 @@ function carregarBackend(opcoes = {}) {
         remove: (k) => { cache.delete(k); },
       }),
     },
-    Session: { getActiveUser: () => ({ getEmail: () => 'teste@exemplo.com' }) },
+    Session: {
+      getActiveUser: () => ({ getEmail: () => '' }),
+      getEffectiveUser: () => ({ getEmail: () => opcoes.dono || 'Dono@Exemplo.com' }),
+    },
+    MailApp: { sendEmail: (m) => { emails.push(m); } },
     HtmlService: {},
   };
   vm.createContext(contexto);
@@ -132,7 +137,7 @@ function carregarBackend(opcoes = {}) {
   vm.runInContext(codigo, contexto, { filename: 'Codigo.gs' });
   // Converte resultado para JSON puro, como faz o google.script.run.
   const api = {};
-  ['obterEstadoPublico', 'entrarAdmin', 'obterEstado', 'registrarVenda', 'excluirVenda', 'sortear', 'reiniciarSorteios', 'prepararPlanilha']
+  ['obterEstadoPublico', 'solicitarCodigo', 'confirmarCodigo', 'sair', 'adicionarAdmin', 'removerAdmin', 'obterEstado', 'registrarVenda', 'excluirVenda', 'sortear', 'reiniciarSorteios', 'prepararPlanilha']
     .forEach((fn) => {
       api[fn] = (...args) => {
         const r = contexto[fn](...JSON.parse(JSON.stringify(args)));
@@ -142,12 +147,21 @@ function carregarBackend(opcoes = {}) {
   api._ss = ss;
   api._ctx = contexto;
   api._cache = cache;
+  api._emails = emails;
+  /** Faz o login completo (pede o código, lê o "e-mail" enviado e confirma). */
+  api.entrar = (email) => {
+    api.solicitarCodigo(email);
+    const msg = emails.filter((m) => m.to === email.toLowerCase()).pop();
+    if (!msg) throw new Error('nenhum código enviado para ' + email);
+    cache.delete('envio:' + email.toLowerCase()); // ignora o intervalo de 1 min nos testes
+    return api.confirmarCodigo(email, /(\d{6})/.exec(msg.subject)[1]).token;
+  };
   api.definirConfig = (chave, valor) => {
     const aba = ss.getSheetByName('Config');
     const linha = aba._linhas.findIndex((l) => l && l[0] === chave);
     if (linha >= 0) aba._linhas[linha][1] = valor;
     else aba._linhas.push([chave, valor, '']);
-    cache.clear(); // na vida real o cache expira em 10 s
+    cache.delete('estadoPublico'); // na vida real o cache público expira em 10 s
   };
   return api;
 }

@@ -5,8 +5,9 @@
   /* ================================================================
    * Estado
    * ================================================================ */
-  var CHAVE_SENHA = 'rifa.senha';
-  var senha = lerSessao(CHAVE_SENHA) || '';
+  var CHAVE_TOKEN = 'rifa.token';
+  var token = lerSessao(CHAVE_TOKEN) || ''; // sessão do administrador (vale 6 h no servidor)
+  var loginEmail = '';
   var estado = null;            // { config, vendas, sorteios }
   var donos = new Map();        // número → venda
   var premiados = new Map();    // número → sorteio
@@ -37,11 +38,12 @@
     });
   }
 
-  function ehAdmin() { return !!(estado && estado.admin && senha); }
+  function ehAdmin() { return !!(estado && estado.usuario && token); }
+  function ehDono() { return ehAdmin() && estado.usuario.papel === 'DONO'; }
 
   function tratarErro(e) {
-    if (e && e.message === 'SENHA_INVALIDA') {
-      toast('Senha do administrador inválida ou alterada. Entre novamente.', 'erro');
+    if (e && e.message === 'SESSAO_INVALIDA') {
+      toast('Sua sessão de administrador expirou ou foi removida. Entre novamente.', 'erro');
       sair();
       return;
     }
@@ -55,8 +57,8 @@
     ligarEventos();
     carregar()
       .catch(function (e) {
-        // Sessão de admin com senha antiga: volta para o modo público.
-        if (e && e.message === 'SENHA_INVALIDA' && senha) { senha = ''; gravarSessao(CHAVE_SENHA, ''); return carregar(); }
+        // Sessão de admin expirada: volta para o modo público.
+        if (e && e.message === 'SESSAO_INVALIDA' && token) { token = ''; gravarSessao(CHAVE_TOKEN, ''); return carregar(); }
         throw e;
       })
       .then(function () {
@@ -77,56 +79,131 @@
 
   /** Admin recebe o estado completo; visitantes, a visão pública (sem dados pessoais). */
   function carregar() {
-    var req = senha ? chamar('obterEstado', senha) : chamar('obterEstadoPublico');
+    var req = token ? chamar('obterEstado', token) : chamar('obterEstadoPublico');
     return req.then(aplicarEstado);
   }
 
   function atualizacaoAutomatica() {
-    if (ocupado || document.hidden || !$('#dialogo').hidden) return;
+    if (ocupado || document.hidden || !$('#dialogo').hidden || !$('#login').hidden) return;
     carregar().catch(function () { /* tenta de novo no próximo ciclo */ });
   }
 
-  function entrar() { entrarComErro('').finally(function () { bloquear(false); }); }
-
-  function entrarComErro(msg) {
-    return pedirSenha(msg).then(function (valor) {
-      if (!valor) return;
-      bloquear(true);
-      return chamar('entrarAdmin', valor)
-        .then(function (novo) {
-          senha = valor;
-          gravarSessao(CHAVE_SENHA, senha);
-          aplicarEstado(novo);
-          trocarAba('cadastro', true);
-          toast('Modo administrador ativado.', 'ok');
-        })
-        .catch(function (e) {
-          bloquear(false);
-          if (e.message === 'SENHA_INVALIDA') return entrarComErro('Senha incorreta.');
-          toast(e.message, 'erro');
-        });
-    });
+  /* ---------- Login: e-mail → código de 6 dígitos ---------- */
+  function abrirLogin() {
+    mostrarPassoLogin('email');
+    $('#login-email').value = loginEmail;
+    $('#login').hidden = false;
+    $('#login-email').focus();
   }
 
-  function pedirSenha(erro) {
-    return confirmar({
-      titulo: 'Área do administrador',
-      html: 'Somente o administrador da rifa pode vender números e realizar o sorteio.',
-      ok: 'Entrar',
-      senha: true,
-      erro: erro,
-    });
+  function fecharLogin() {
+    $('#login').hidden = true;
+    $('#login-codigo').value = '';
+  }
+
+  function mostrarPassoLogin(passo, mensagem) {
+    $('#login').dataset.passo = passo;
+    $('#login-passo-email').hidden = passo !== 'email';
+    $('#login-passo-codigo').hidden = passo !== 'codigo';
+    $('#login-erro').hidden = true;
+    if (passo === 'email') {
+      $('#login-texto').textContent = 'Digite seu e-mail de administrador. Você vai receber um código de 6 dígitos nele.';
+      $('#login-ok').textContent = 'Enviar código';
+    } else {
+      $('#login-texto').innerHTML = esc(mensagem || '') + '<br>Digite o código enviado para <b>' + esc(loginEmail) + '</b>.';
+      $('#login-ok').textContent = 'Entrar';
+      $('#login-codigo').value = '';
+      $('#login-codigo').focus();
+    }
+  }
+
+  function erroLogin(msg) {
+    $('#login-erro').textContent = msg;
+    $('#login-erro').hidden = false;
+  }
+
+  function enviarLogin(ev) {
+    ev.preventDefault();
+    if ($('#login-ok').disabled) return;
+    var passo = $('#login').dataset.passo;
+    $('#login-ok').disabled = true;
+    var req;
+    if (passo === 'email') {
+      loginEmail = $('#login-email').value.trim().toLowerCase();
+      if (!loginEmail) { $('#login-ok').disabled = false; erroLogin('Informe seu e-mail.'); return; }
+      req = chamar('solicitarCodigo', loginEmail).then(function (r) { mostrarPassoLogin('codigo', r.mensagem); });
+    } else {
+      var codigo = $('#login-codigo').value.replace(/\D/g, '');
+      if (codigo.length !== 6) { $('#login-ok').disabled = false; erroLogin('O código tem 6 dígitos.'); return; }
+      req = chamar('confirmarCodigo', loginEmail, codigo).then(function (r) {
+        token = r.token;
+        gravarSessao(CHAVE_TOKEN, token);
+        fecharLogin();
+        aplicarEstado(r.estado);
+        trocarAba('cadastro', true);
+        toast('Você entrou como ' + r.estado.usuario.email, 'ok');
+      });
+    }
+    req.catch(function (e) { erroLogin(e.message); })
+      .finally(function () { $('#login-ok').disabled = false; });
   }
 
   function sair() {
-    senha = '';
-    gravarSessao(CHAVE_SENHA, '');
+    if (token) chamar('sair', token).catch(function () {});
+    token = '';
+    gravarSessao(CHAVE_TOKEN, '');
     selecionados.clear();
-    if (estado) estado.admin = false;
-    document.body.classList.remove('admin');
+    if (estado) estado.usuario = null;
+    document.body.classList.remove('admin', 'dono');
     carregar()
-      .then(function () { trocarAba(abaAtual === 'cadastro' ? 'conferir' : abaAtual, true); })
+      .then(function () { trocarAba(abaAtual === 'cadastro' || abaAtual === 'admins' ? 'conferir' : abaAtual, true); })
       .catch(function (e) { toast(e.message, 'erro'); });
+  }
+
+  /* ---------- Administradores (só o dono) ---------- */
+  function renderizarAdmins() {
+    if (!ehDono()) { $('#lista-admins').innerHTML = ''; return; }
+    $('#lista-admins').innerHTML = estado.administradores.map(function (a) {
+      var dono = a.papel === 'DONO';
+      return '<article class="venda"><div><div class="venda__nome">' + esc(a.email) + '</div>' +
+        '<div class="venda__meta">' + (dono ? 'Dono da rifa' : 'Adicionado por ' + esc(a.adicionadoPor) +
+        (a.dataHora ? ' · ' + formatarData(a.dataHora) : '')) + '</div></div>' +
+        '<div class="venda__lado"><span class="selo' + (dono ? ' selo--dono' : '') + '">' + (dono ? 'Dono' : 'Admin') + '</span>' +
+        (dono ? '' : '<button type="button" class="btn btn--perigo-fantasma btn--icone" data-remover-admin="' + esc(a.email) + '">Remover</button>') +
+        '</div></article>';
+    }).join('');
+  }
+
+  function adicionarAdmin(ev) {
+    ev.preventDefault();
+    var email = $('#campo-admin-email').value.trim().toLowerCase();
+    if (!email || ocupado) return;
+    confirmar({
+      titulo: 'Adicionar administrador?',
+      html: '<b>' + esc(email) + '</b> poderá cadastrar vendas, excluir vendas e fazer o sorteio.',
+      ok: 'Adicionar',
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return chamar('adicionarAdmin', token, email)
+        .then(function (novo) { $('#campo-admin-email').value = ''; aplicarEstado(novo); toast(email + ' agora é administrador.', 'ok'); })
+        .catch(tratarErro);
+    }).finally(function () { bloquear(false); });
+  }
+
+  function removerAdmin(email) {
+    confirmar({
+      titulo: 'Remover administrador?',
+      html: '<b>' + esc(email) + '</b> perde o acesso imediatamente.',
+      ok: 'Remover',
+      perigo: true,
+    }).then(function (sim) {
+      if (!sim) return;
+      bloquear(true);
+      return chamar('removerAdmin', token, email)
+        .then(function (novo) { aplicarEstado(novo); toast(email + ' foi removido.', 'ok'); })
+        .catch(tratarErro);
+    }).finally(function () { bloquear(false); });
   }
 
   function aplicarEstado(novo) {
@@ -144,6 +221,11 @@
     });
 
     document.body.classList.toggle('admin', ehAdmin());
+    document.body.classList.toggle('dono', ehDono());
+    if (ehAdmin()) {
+      $('#selo-admin').textContent = (ehDono() ? 'Dono · ' : 'Admin · ') + estado.usuario.email;
+      $('#selo-admin').title = estado.usuario.email;
+    }
     $('#campo-busca').placeholder = ehAdmin() ? 'Buscar por nome, telefone ou número' : 'Buscar por nome ou número';
     renderizarTudo();
     if (removidos) sincronizarCampoNumeros();
@@ -158,6 +240,7 @@
     renderizarConferir();
     renderizarSorteio();
     renderizarAuditoria();
+    renderizarAdmins();
   }
 
   function renderizarAuditoria() {
@@ -401,7 +484,7 @@
     }).then(function (sim) {
       if (!sim) return;
       bloquear(true);
-      return chamar('registrarVenda', senha, {
+      return chamar('registrarVenda', token, {
         comprador: comprador,
         telefone: $('#campo-telefone').value,
         observacao: $('#campo-obs').value,
@@ -433,7 +516,7 @@
     }).then(function (sim) {
       if (!sim) return;
       bloquear(true);
-      return chamar('excluirVenda', senha, id)
+      return chamar('excluirVenda', token, id)
         .then(function (novo) { aplicarEstado(novo); toast('Venda excluída.', 'ok'); })
         .catch(function (e) { tratarErro(e); return carregar().catch(function () {}); });
     }).finally(function () { bloquear(false); });
@@ -453,7 +536,7 @@
     }).then(function (sim) {
       if (!sim) return;
       bloquear(true);
-      return animarSorteio(pool, chamar('sortear', senha))
+      return animarSorteio(pool, chamar('sortear', token))
         .then(function (r) {
           aplicarEstadoSemDisplay(r.estado);
           toast('🏆 ' + r.resultado.premio + ': nº ' + formatarNumero(r.resultado.numero) + ' — ' + r.resultado.comprador, 'ok');
@@ -538,7 +621,7 @@
     }).then(function (sim) {
       if (!sim) return;
       bloquear(true);
-      return chamar('reiniciarSorteios', senha)
+      return chamar('reiniciarSorteios', token)
         .then(function (novo) { aplicarEstado(novo); toast('Sorteios reiniciados.', 'ok'); })
         .catch(tratarErro);
     }).finally(function () { bloquear(false); });
@@ -572,14 +655,14 @@
   }
 
   function trocarAba(nome, semRecarregar) {
-    if (nome === 'cadastro' && !ehAdmin()) nome = 'conferir';
+    if ((nome === 'cadastro' && !ehAdmin()) || (nome === 'admins' && !ehDono())) nome = 'conferir';
     abaAtual = nome;
     document.querySelectorAll('.aba').forEach(function (b) {
       var ativa = b.dataset.aba === nome;
       b.classList.toggle('ativa', ativa);
       b.setAttribute('aria-selected', ativa);
     });
-    ['cadastro', 'conferir', 'sorteio', 'auditoria'].forEach(function (p) { $('#painel-' + p).hidden = p !== nome; });
+    ['cadastro', 'conferir', 'sorteio', 'auditoria', 'admins'].forEach(function (p) { $('#painel-' + p).hidden = p !== nome; });
     // Mantém os dados frescos quando várias pessoas usam o app ao mesmo tempo.
     if (!semRecarregar && !ocupado && Date.now() - ultimoCarregamento > INTERVALO_ATUALIZACAO) carregar().catch(tratarErro);
   }
@@ -600,7 +683,17 @@
    * Eventos
    * ================================================================ */
   function ligarEventos() {
-    $('#btn-entrar').addEventListener('click', entrar);
+    $('#btn-entrar').addEventListener('click', abrirLogin);
+    $('#login-form').addEventListener('submit', enviarLogin);
+    $('#login-cancelar').addEventListener('click', fecharLogin);
+    $('#login-voltar').addEventListener('click', function () { mostrarPassoLogin('email'); $('#login-email').focus(); });
+    $('#login').addEventListener('keydown', function (e) { if (e.key === 'Escape') fecharLogin(); });
+    $('#login').addEventListener('click', function (e) { if (e.target === this) fecharLogin(); });
+    $('#form-admin').addEventListener('submit', adicionarAdmin);
+    $('#lista-admins').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-remover-admin]');
+      if (b && !ocupado) removerAdmin(b.getAttribute('data-remover-admin'));
+    });
     $('#btn-sair').addEventListener('click', function () { sair(); toast('Você saiu do modo administrador.', 'ok'); });
     document.addEventListener('click', function (ev) {
       var a = ev.target.closest('[data-ir]');
@@ -690,12 +783,10 @@
       $('#dialogo-texto').innerHTML = op.html || '';
       ok.textContent = op.ok || 'Confirmar';
       ok.className = 'btn ' + (op.perigo ? 'btn--perigo' : 'btn--primario');
-      var comCampo = !!(op.exigir || op.senha);
+      var comCampo = !!op.exigir;
       campo.hidden = !comCampo;
       campo.value = '';
-      campo.type = op.senha ? 'password' : 'text';
-      campo.autocomplete = op.senha ? 'current-password' : 'off';
-      campo.placeholder = op.senha ? 'Senha' : (op.exigir || '');
+      campo.placeholder = op.exigir || '';
       ok.disabled = comCampo;
       $('#dialogo-erro').textContent = op.erro || '';
       $('#dialogo-erro').hidden = !op.erro;
@@ -703,7 +794,7 @@
       (comCampo ? campo : ok).focus();
 
       function validar() {
-        ok.disabled = op.senha ? !campo.value.trim() : campo.value.trim().toUpperCase() !== op.exigir;
+        ok.disabled = campo.value.trim().toUpperCase() !== op.exigir;
       }
       function fechar(resposta) {
         dialogo.hidden = true;
@@ -714,7 +805,7 @@
         campo.removeEventListener('input', validar);
         resolve(resposta);
       }
-      function sim() { if (!ok.disabled) fechar(op.senha ? campo.value.trim() : true); }
+      function sim() { if (!ok.disabled) fechar(true); }
       function nao() { fechar(false); }
       function teclas(e) {
         if (e.key === 'Escape') nao();

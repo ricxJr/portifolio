@@ -3,12 +3,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { carregarBackend } = require('./gas-mock');
 
-const S = 'senha-teste-123';
+const DONO = 'dono@exemplo.com';
+let S; // token de sessão do dono
 
 function novo() {
   const b = carregarBackend();
   b.prepararPlanilha();
-  b.definirConfig('SENHA', S);
+  S = b.entrar(DONO);
   return b;
 }
 
@@ -117,39 +118,87 @@ test('reiniciar sorteios limpa resultados e registra auditoria', () => {
   const e = b.reiniciarSorteios(S);
   assert.equal(e.sorteios.length, 0);
   const acoes = b._ss.getSheetByName('Auditoria')._linhas.slice(1).map((l) => l[2]);
-  assert.deepEqual(acoes, ['VENDA', 'SORTEIO', 'SORTEIO', 'REINÍCIO DOS SORTEIOS']);
+  assert.deepEqual(acoes, ['LOGIN', 'VENDA', 'SORTEIO', 'SORTEIO', 'REINÍCIO DOS SORTEIOS']);
   assert.equal(b.sortear(S).resultado.ordem, 1);
 });
 
-test('prepararPlanilha gera senha forte de administrador', () => {
-  const b = carregarBackend();
+test('prepararPlanilha cadastra quem instalou como DONO (sem e-mail fixo no código)', () => {
+  const b = carregarBackend({ dono: 'Fulano@Gmail.com' });
   b.prepararPlanilha();
-  const linha = b._ss.getSheetByName('Config')._linhas.find((l) => l && l[0] === 'SENHA');
-  assert.match(linha[1], /^[A-Za-z0-9]{12}$/);
-  assert.equal(b.entrarAdmin(linha[1]).admin, true);
+  b.prepararPlanilha(); // idempotente
+  const linhas = b._ss.getSheetByName('Administradores')._linhas.slice(1).filter((l) => l[0]);
+  assert.equal(linhas.length, 1);
+  assert.deepEqual(linhas[0].slice(0, 2), ['fulano@gmail.com', 'DONO']);
 });
 
-test('admin: toda operação de escrita exige a senha', () => {
+test('login: código vai só para administradores e não revela quem é admin', () => {
   const b = novo();
-  assert.throws(() => b.entrarAdmin(''), /SENHA_INVALIDA/);
-  assert.throws(() => b.obterEstado('errada'), /SENHA_INVALIDA/);
-  assert.throws(() => b.registrarVenda('errada', { comprador: 'A', numeros: [1] }), /SENHA_INVALIDA/);
-  assert.throws(() => b.registrarVenda(undefined, { comprador: 'A', numeros: [1] }), /SENHA_INVALIDA/);
-  assert.throws(() => b.excluirVenda('x', 'ID'), /SENHA_INVALIDA/);
-  assert.throws(() => b.sortear(''), /SENHA_INVALIDA/);
-  assert.throws(() => b.reiniciarSorteios('senha-teste-12'), /SENHA_INVALIDA/);
-  assert.throws(() => b.sortear('senha-teste-1234'), /SENHA_INVALIDA/);
+  const antes = b._emails.length;
+  const r = b.solicitarCodigo('estranho@exemplo.com');
+  assert.equal(r.enviado, true);
+  assert.equal(b._emails.length, antes, 'enviou e-mail para quem não é admin');
+  assert.equal(b.solicitarCodigo(' DONO@exemplo.com ').mensagem, r.mensagem);
+  assert.equal(b._emails.length, antes + 1);
+  assert.throws(() => b.solicitarCodigo(DONO), /Aguarde 1 minuto/);
+  assert.throws(() => b.solicitarCodigo('invalido'), /e-mail válido/);
+});
+
+test('login: código errado, tentativas limitadas e uso único', () => {
+  const b = novo();
+  b._cache.delete('envio:' + DONO);
+  b.solicitarCodigo(DONO);
+  const codigo = /(\d{6})/.exec(b._emails[b._emails.length - 1].subject)[1];
+  const errado = codigo === '000000' ? '111111' : '000000';
+  for (let i = 1; i <= 4; i++) assert.throws(() => b.confirmarCodigo(DONO, errado), /Restam/);
+  assert.throws(() => b.confirmarCodigo(DONO, errado), /esgotadas/);
+  assert.throws(() => b.confirmarCodigo(DONO, codigo), /expirado/, 'código continuou válido após esgotar');
+  b._cache.delete('envio:' + DONO);
+  b.solicitarCodigo(DONO);
+  const novoCodigo = /(\d{6})/.exec(b._emails[b._emails.length - 1].subject)[1];
+  const r = b.confirmarCodigo(DONO, novoCodigo);
+  assert.match(r.token, /^[0-9a-f]{64}$/);
+  assert.equal(r.estado.usuario.papel, 'DONO');
+  assert.throws(() => b.confirmarCodigo(DONO, novoCodigo), /expirado/, 'código reutilizado');
+});
+
+test('admin: toda operação de escrita exige sessão válida', () => {
+  const b = novo();
+  for (const t of ['', undefined, 'token-falso', S + 'x']) {
+    assert.throws(() => b.obterEstado(t), /SESSAO_INVALIDA/);
+    assert.throws(() => b.registrarVenda(t, { comprador: 'A', numeros: [1] }), /SESSAO_INVALIDA/);
+    assert.throws(() => b.excluirVenda(t, 'ID'), /SESSAO_INVALIDA/);
+    assert.throws(() => b.sortear(t), /SESSAO_INVALIDA/);
+    assert.throws(() => b.reiniciarSorteios(t), /SESSAO_INVALIDA/);
+    assert.throws(() => b.adicionarAdmin(t, 'x@y.com'), /SESSAO_INVALIDA/);
+  }
   assert.equal(b.obterEstadoPublico().vendas.length, 0);
+  b.sair(S);
+  assert.throws(() => b.obterEstado(S), /SESSAO_INVALIDA/);
 });
 
-test('admin: senha vazia ou curta desativa a administração', () => {
+test('dono adiciona admin; admin opera mas não gerencia admins; remoção corta acesso na hora', () => {
   const b = novo();
-  b.definirConfig('SENHA', '');
-  assert.throws(() => b.entrarAdmin(''), /Administração desativada/);
-  b.definirConfig('SENHA', '1234567');
-  assert.throws(() => b.sortear('1234567'), /Administração desativada/);
-  b.definirConfig('SENHA', '12345678');
-  assert.equal(b.entrarAdmin('12345678').admin, true);
+  let e = b.adicionarAdmin(S, ' Ajudante@Gmail.com ');
+  assert.deepEqual(e.administradores.map((a) => [a.email, a.papel]), [[DONO, 'DONO'], ['ajudante@gmail.com', 'ADMIN']]);
+  assert.throws(() => b.adicionarAdmin(S, 'ajudante@gmail.com'), /já é administrador/);
+  assert.throws(() => b.adicionarAdmin(S, 'sem-arroba'), /e-mail válido/);
+
+  const t = b.entrar('ajudante@gmail.com');
+  e = b.registrarVenda(t, { comprador: 'Ana', numeros: [1] });
+  assert.equal(e.usuario.papel, 'ADMIN');
+  assert.deepEqual(e.administradores, [], 'admin comum não deve ver a lista de admins');
+  assert.throws(() => b.adicionarAdmin(t, 'outro@x.com'), /Só o dono/);
+  assert.throws(() => b.removerAdmin(t, DONO), /Só o dono/);
+
+  assert.throws(() => b.removerAdmin(S, DONO), /dono não pode ser removido/);
+  b.removerAdmin(S, 'ajudante@gmail.com');
+  assert.throws(() => b.registrarVenda(t, { comprador: 'Bia', numeros: [2] }), /SESSAO_INVALIDA/);
+
+  const aud = b._ss.getSheetByName('Auditoria')._linhas.slice(1);
+  const venda = aud.find((l) => l[2] === 'VENDA');
+  assert.equal(venda[1], 'ajudante@gmail.com', 'auditoria deve registrar quem vendeu');
+  assert.ok(aud.some((l) => l[2] === 'ADMIN REMOVIDO'));
+  assert.ok(!JSON.stringify(b.obterEstadoPublico().historico).includes('@'), 'histórico público expôs e-mail');
 });
 
 test('visão pública: sem telefone, observação nem sobrenome completo', () => {
@@ -159,8 +208,10 @@ test('visão pública: sem telefone, observação nem sobrenome completo', () =>
   b.sortear(S);
   const p = b.obterEstadoPublico();
   assert.equal(p.admin, false);
+  assert.equal(p.usuario, undefined);
   assert.deepEqual(p.vendas.map((v) => v.comprador).sort(), ['Maria S.', 'Zé']);
   const json = JSON.stringify(p);
+  assert.ok(!json.includes(DONO), 'vazou e-mail de admin');
   assert.ok(!json.includes('99999'), 'vazou telefone');
   assert.ok(!json.includes('pix'), 'vazou observação');
   assert.ok(!json.includes('Souza'), 'vazou sobrenome');

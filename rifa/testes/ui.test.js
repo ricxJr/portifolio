@@ -36,8 +36,26 @@ async function main() {
   backend.definirConfig('PREMIO_3', 'Cesta de chocolates');
   backend.definirConfig('PREMIO_4', 'Vale-compras R$ 200');
   backend.definirConfig('PREMIO_5', 'Kit churrasco');
-  const SENHA = 'Admin-Rifa-2026';
-  backend.definirConfig('SENHA', SENHA);
+  const DONO = 'dono@exemplo.com';
+  const TK = backend.entrar(DONO); // sessão "do servidor" para conferências do teste
+  const codigoEnviado = (email) =>
+    /(\d{6})/.exec(backend._emails.filter((m) => m.to === email).pop().subject)[1];
+  async function loginUI(pg, email, codigoErrado) {
+    await pg.click('#btn-entrar');
+    await pg.fill('#login-email', email);
+    await pg.click('#login-ok');
+    await pg.waitForSelector('#login-passo-codigo:not([hidden])');
+    const codigo = codigoEnviado(email);
+    if (codigoErrado) {
+      await pg.fill('#login-codigo', codigo === '000000' ? '111111' : '000000');
+      await pg.click('#login-ok');
+      await pg.waitForSelector('#login-erro:not([hidden])');
+      assert.match(await pg.textContent('#login-erro'), /incorreto/);
+    }
+    await pg.fill('#login-codigo', codigo);
+    await pg.click('#login-ok');
+    await pg.waitForSelector('body.admin');
+  }
 
   const browser = await chromium.launch();
   const erros = [];
@@ -68,14 +86,19 @@ async function main() {
   assert.equal(await page.isVisible('#btn-reiniciar'), false);
   await shot(page, '0-publico');
 
-  // Login: senha errada, depois certa
+  // Quem não é admin: recebe a mesma mensagem, mas nenhum e-mail é enviado
+  const enviadosAntes = backend._emails.length;
   await page.click('#btn-entrar');
-  await page.fill('#dialogo-campo', 'errada');
-  await page.click('#dialogo-ok');
-  await page.waitForSelector('#dialogo-erro:not([hidden])');
-  await page.fill('#dialogo-campo', SENHA);
-  await page.click('#dialogo-ok');
-  await page.waitForSelector('body.admin');
+  await page.fill('#login-email', 'curioso@exemplo.com');
+  await page.click('#login-ok');
+  await page.waitForSelector('#login-passo-codigo:not([hidden])');
+  assert.equal(backend._emails.length, enviadosAntes);
+  await page.click('#login-cancelar');
+
+  // Dono entra (código errado primeiro)
+  await loginUI(page, DONO, true);
+  assert.match(await page.textContent('#selo-admin'), /Dono · dono@exemplo.com/);
+  assert.equal(await page.isVisible('.aba[data-aba="admins"]'), true);
   assert.equal(await page.isVisible('#painel-cadastro'), true);
   assert.equal(await page.locator('#grade-cadastro .num').count(), 200);
   assert.equal(await page.textContent('#titulo-rifa'), 'Rifa da Festa Junina');
@@ -88,7 +111,7 @@ async function main() {
   await page.click('#btn-registrar');
   await page.click('#dialogo-ok');
   await page.waitForSelector('.toast--ok');
-  assert.equal(backend.obterEstado(SENHA).vendas.length, 1);
+  assert.equal(backend.obterEstado(TK).vendas.length, 1);
   assert.equal(await page.getAttribute('#grade-cadastro .num[data-n="42"]', 'disabled'), '');
 
   // Venda 2: digitando faixa + número já vendido (deve avisar e ignorar)
@@ -116,9 +139,9 @@ async function main() {
   // Conflito: outro vendedor vende o 150 por fora; esta tela tenta vender o 150
   await page.fill('#campo-comprador', 'Carlos');
   await page.click('#grade-cadastro .num[data-n="150"]').catch(() => {});
-  const livre150 = !backend.obterEstado(SENHA).vendas.some((v) => v.numeros.includes(150));
+  const livre150 = !backend.obterEstado(TK).vendas.some((v) => v.numeros.includes(150));
   if (livre150) {
-    backend.registrarVenda(SENHA, { comprador: 'Outro vendedor', numeros: [150] });
+    backend.registrarVenda(TK, { comprador: 'Outro vendedor', numeros: [150] });
     await page.click('#btn-registrar');
     await page.click('#dialogo-ok');
     await page.waitForSelector('.toast--erro');
@@ -131,30 +154,30 @@ async function main() {
   // Conferir
   await page.click('.aba[data-aba="conferir"]');
   await page.fill('#campo-busca', '42');
-  assert.equal(await page.locator('.venda').count(), 1);
-  assert.match(await page.textContent('.venda'), /Maria Souza/);
+  assert.equal(await page.locator('#lista-vendas .venda').count(), 1);
+  assert.match(await page.textContent('#lista-vendas .venda'), /Maria Souza/);
   await page.fill('#campo-busca', 'joao');
-  assert.match(await page.textContent('.venda'), /João Pereira/);
+  assert.match(await page.textContent('#lista-vendas .venda'), /João Pereira/);
   await page.fill('#campo-busca', '');
   await shot(page, '2-conferir');
 
   // Excluir venda do João
-  const qtdAntes = backend.obterEstado(SENHA).vendas.length;
+  const qtdAntes = backend.obterEstado(TK).vendas.length;
   await page.fill('#campo-busca', 'João');
-  await page.click('.venda [data-excluir]');
+  await page.click('#lista-vendas .venda [data-excluir]');
   await page.click('#dialogo-ok');
   await page.waitForFunction((n) => document.querySelector('#contagem-vendas').textContent === String(n), qtdAntes - 1);
 
   // Sorteio
   await page.click('.aba[data-aba="sorteio"]');
-  const vendidos = new Set(backend.obterEstado(SENHA).vendas.flatMap((v) => v.numeros));
+  const vendidos = new Set(backend.obterEstado(TK).vendas.flatMap((v) => v.numeros));
   for (let i = 1; i <= 5; i++) {
     await page.click('#btn-sortear');
     await page.click('#dialogo-ok');
     await page.waitForFunction((i) => document.querySelectorAll('.premio.feito').length === i, i, { timeout: 10000 });
     await page.waitForSelector('#display.revelado');
     await page.waitForFunction(() => !document.querySelector('#display').classList.contains('girando'));
-    const s = backend.obterEstado(SENHA).sorteios[i - 1];
+    const s = backend.obterEstado(TK).sorteios[i - 1];
     assert.ok(vendidos.has(s.numero));
     assert.equal(Number(await page.textContent('#display-numero')), s.numero);
     if (i === 2) await shot(page, '3-sorteio');
@@ -175,7 +198,7 @@ async function main() {
   await page.fill('#dialogo-campo', 'reiniciar');
   await page.click('#dialogo-ok');
   await page.waitForFunction(() => document.querySelectorAll('.premio.feito').length === 0);
-  assert.equal(backend.obterEstado(SENHA).sorteios.length, 0);
+  assert.equal(backend.obterEstado(TK).sorteios.length, 0);
 
   // Celular
   const cel = await abrir({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
@@ -184,7 +207,7 @@ async function main() {
   await shot(cel, '5-celular');
 
   // Visitante depois do sorteio: vê resultados, histórico e link do código, sem dados pessoais
-  backend.sortear(SENHA);
+  backend.sortear(TK);
   const pub = await abrir({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
   const p2 = pub;
   const corpo = await pub.textContent('body');
@@ -201,8 +224,31 @@ async function main() {
 
   // Atualização automática: admin sorteia, visitante vê sem recarregar
   await pub.click('.aba[data-aba="sorteio"]');
-  backend.sortear(SENHA);
+  backend.sortear(TK);
   await pub.waitForFunction(() => document.querySelectorAll('.premio.feito').length === 2, null, { timeout: 25000 });
+
+  // Dono cadastra um administrador pela tela
+  await page.click('.aba[data-aba="admins"]');
+  await page.fill('#campo-admin-email', 'Ajudante@Gmail.com');
+  await page.click('#form-admin button[type="submit"]');
+  await page.click('#dialogo-ok');
+  await page.waitForFunction(() => document.querySelectorAll('#lista-admins .venda').length === 2);
+  await shot(page, '7-admins');
+
+  // O novo admin entra: pode cadastrar, mas não vê a aba Admins
+  const aj = await abrir({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
+  await loginUI(aj, 'ajudante@gmail.com');
+  assert.equal(await aj.isVisible('.aba[data-aba="cadastro"]'), true);
+  assert.equal(await aj.isVisible('.aba[data-aba="admins"]'), false);
+  assert.match(await aj.textContent('#selo-admin'), /Admin · ajudante@gmail.com/);
+
+  // Dono remove: o ajudante perde o acesso na próxima ação
+  await page.click('#lista-admins [data-remover-admin="ajudante@gmail.com"]');
+  await page.click('#dialogo-ok');
+  await page.waitForFunction(() => document.querySelectorAll('#lista-admins .venda').length === 1);
+  await aj.click('#btn-atualizar');
+  await aj.waitForFunction(() => !document.body.classList.contains('admin'));
+  assert.equal(await aj.isVisible('.aba[data-aba="cadastro"]'), false);
 
   // Admin sai
   await page.click('#btn-sair');

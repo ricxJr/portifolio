@@ -26,7 +26,7 @@
         </div>
       </div>
       <div class="topo__acoes">
-        <span class="selo selo--admin so-admin">Administrador</span>
+        <span id="selo-admin" class="selo selo--admin so-admin">Administrador</span>
         <button id="btn-atualizar" class="btn btn--fantasma" type="button" title="Atualizar dados">
           <span aria-hidden="true">↻</span><span class="rotulo"> Atualizar</span>
         </button>
@@ -50,6 +50,7 @@
       <button class="aba ativa" role="tab" data-aba="conferir" aria-selected="true">Números</button>
       <button class="aba" role="tab" data-aba="sorteio" aria-selected="false">Sorteio</button>
       <button class="aba" role="tab" data-aba="auditoria" aria-selected="false">Auditoria</button>
+      <button class="aba so-dono" role="tab" data-aba="admins" aria-selected="false">Admins</button>
     </nav>
 
     <!-- ================= CADASTRO ================= -->
@@ -192,6 +193,7 @@
               <li><code>apps-script/Codigo.gs</code> → função <code>sortear</code>: a lista de concorrentes é formada só pelos números vendidos e ainda não sorteados.</li>
               <li>Função <code>inteiroAleatorio_</code>: número aleatório criptográfico com amostragem por rejeição (todos têm a mesma chance).</li>
               <li>Depois do 1º sorteio, ninguém consegue vender nem excluir números (<code>registrarVenda</code> e <code>excluirVenda</code>).</li>
+              <li>Só e-mails cadastrados como administrador conseguem vender ou sortear, e cada ação fica registrada com o e-mail de quem fez (<code>exigirAdmin_</code>).</li>
               <li>Os testes automatizados (pasta <code>testes/</code>) rodam no GitHub a cada alteração, inclusive o teste estatístico de uniformidade.</li>
             </ul>
           </div>
@@ -201,6 +203,23 @@
           <h2>Histórico do sorteio</h2>
           <p class="muted pequeno">Todo sorteio e todo reinício ficam registrados aqui com data e hora, e não podem ser escondidos pelo app.</p>
           <ol id="lista-historico" class="lista-historico"></ol>
+        </div>
+      </section>
+
+      <!-- ================= ADMINISTRADORES (só o dono) ================= -->
+      <section id="painel-admins" class="painel" role="tabpanel" hidden>
+        <div class="cartao">
+          <h2>Administradores</h2>
+          <p class="muted">Administradores podem cadastrar vendas e fazer o sorteio. Só o dono adiciona ou remove administradores.
+            Cada um entra com o próprio e-mail e recebe um código de acesso nele. Quem não está nesta lista só consegue visualizar.</p>
+          <form id="form-admin" class="linha mt" autocomplete="off">
+            <label class="campo campo--largo">
+              <span>E-mail do novo administrador</span>
+              <input id="campo-admin-email" type="email" maxlength="254" required placeholder="pessoa@gmail.com">
+            </label>
+            <button class="btn btn--primario" type="submit">Adicionar</button>
+          </form>
+          <div id="lista-admins" class="lista-vendas mt"></div>
         </div>
       </section>
     </main>
@@ -226,6 +245,26 @@
         <button id="dialogo-ok" class="btn btn--primario" type="button">Confirmar</button>
       </div>
     </div>
+  </div>
+
+  <!-- Login do administrador: e-mail → código -->
+  <div id="login" class="dialogo" hidden role="dialog" aria-modal="true" aria-labelledby="login-titulo">
+    <form id="login-form" class="dialogo__caixa" autocomplete="on">
+      <h2 id="login-titulo">Área do administrador</h2>
+      <p id="login-texto" class="dialogo__texto"></p>
+      <div id="login-passo-email">
+        <input id="login-email" type="email" autocomplete="email" maxlength="254" placeholder="seu@email.com">
+      </div>
+      <div id="login-passo-codigo" hidden>
+        <input id="login-codigo" class="campo-codigo" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+        <button type="button" id="login-voltar" class="link link--botao">Usar outro e-mail ou pedir novo código</button>
+      </div>
+      <p id="login-erro" class="erro" hidden></p>
+      <div class="linha linha--fim mt">
+        <button type="button" id="login-cancelar" class="btn btn--fantasma">Cancelar</button>
+        <button type="submit" id="login-ok" class="btn btn--primario">Enviar código</button>
+      </div>
+    </form>
   </div>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
