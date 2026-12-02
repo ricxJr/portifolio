@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rifa</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap">
+  <?!= incluir('Estilos'); ?>
+</head>
+<body>
+  <div id="carregando" class="carregando">
+    <div class="spinner" aria-hidden="true"></div>
+    <p>Carregando a rifa…</p>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <header class="topo">
+      <div class="topo__marca">
+        <span class="marca" aria-hidden="true">🎟️</span>
+        <div>
+          <h1 id="titulo-rifa">Rifa</h1>
+          <p class="muted" id="subtitulo">—</p>
+        </div>
+      </div>
+      <div class="topo__acoes">
+        <span id="selo-admin" class="selo selo--admin so-admin">Administrador</span>
+        <button id="btn-atualizar" class="btn btn--fantasma" type="button" title="Atualizar dados">
+          <span aria-hidden="true">↻</span><span class="rotulo"> Atualizar</span>
+        </button>
+        <button id="btn-entrar" class="btn btn--fantasma so-publico" type="button" title="Área do administrador">
+          <span aria-hidden="true">🔒</span><span class="rotulo"> Admin</span>
+        </button>
+        <button id="btn-sair" class="btn btn--fantasma so-admin" type="button">Sair</button>
+      </div>
+    </header>
+
+    <section class="kpis" aria-label="Resumo">
+      <div class="kpi"><span class="kpi__rotulo">Vendidos</span><strong id="kpi-vendidos">0</strong></div>
+      <div class="kpi"><span class="kpi__rotulo">Disponíveis</span><strong id="kpi-disponiveis">0</strong></div>
+      <div class="kpi"><span class="kpi__rotulo">Compradores</span><strong id="kpi-compradores">0</strong></div>
+      <div class="kpi" id="kpi-valor-box"><span class="kpi__rotulo">Arrecadado</span><strong id="kpi-valor">R$ 0,00</strong></div>
+      <div class="kpi kpi--barra" aria-hidden="true"><div class="barra"><div id="barra-progresso"></div></div></div>
+    </section>
+
+    <nav class="abas" role="tablist">
+      <button class="aba so-admin" role="tab" data-aba="cadastro" aria-selected="false">Cadastrar</button>
+      <button class="aba ativa" role="tab" data-aba="conferir" aria-selected="true">Números</button>
+      <button class="aba" role="tab" data-aba="sorteio" aria-selected="false">Sorteio</button>
+      <button class="aba" role="tab" data-aba="auditoria" aria-selected="false">Auditoria</button>
+      <button class="aba so-dono" role="tab" data-aba="admins" aria-selected="false">Admins</button>
+    </nav>
+
+    <!-- ================= CADASTRO ================= -->
+    <main>
+      <section id="painel-cadastro" class="painel" role="tabpanel" hidden>
+        <div id="aviso-encerrado" class="aviso" hidden>
+          🔒 Vendas encerradas: o sorteio já começou. Para voltar a vender, reinicie os sorteios na aba <b>Sorteio</b>.
+        </div>
+
+        <form id="form-venda" class="grade-cadastro" autocomplete="off">
+          <div class="cartao">
+            <h2>Comprador</h2>
+            <label class="campo">
+              <span>Nome *</span>
+              <input id="campo-comprador" list="lista-compradores" maxlength="80" required placeholder="Nome de quem comprou">
+              <datalist id="lista-compradores"></datalist>
+            </label>
+            <label class="campo">
+              <span>Telefone</span>
+              <input id="campo-telefone" maxlength="30" inputmode="tel" placeholder="(00) 00000-0000">
+            </label>
+            <label class="campo">
+              <span>Observação</span>
+              <input id="campo-obs" maxlength="200" placeholder="Ex.: pagou via Pix">
+            </label>
+
+            <h2 class="mt">Números</h2>
+            <label class="campo">
+              <span>Digite os números <small class="muted">(ex.: 7, 12, 30-35)</small></span>
+              <input id="campo-numeros" placeholder="Ou clique nos números ao lado">
+            </label>
+            <p id="aviso-numeros" class="erro" hidden></p>
+            <div class="linha">
+              <label class="campo campo--curto">
+                <span>Quantidade</span>
+                <input id="campo-qtd-aleatoria" type="number" min="1" value="1">
+              </label>
+              <button id="btn-aleatorio" class="btn btn--secundario" type="button">🎲 Escolher para mim</button>
+            </div>
+          </div>
+
+          <div class="cartao">
+            <div class="cartao__cabecalho">
+              <h2>Escolha os números</h2>
+              <div class="legenda">
+                <span><i class="ponto ponto--livre"></i>Livre</span>
+                <span><i class="ponto ponto--selecionado"></i>Selecionado</span>
+                <span><i class="ponto ponto--vendido"></i>Vendido</span>
+              </div>
+            </div>
+            <div id="grade-cadastro" class="grade-numeros" role="group" aria-label="Números da rifa"></div>
+          </div>
+
+          <div class="resumo-venda">
+            <div>
+              <strong id="resumo-qtd">Nenhum número selecionado</strong>
+              <p class="muted" id="resumo-lista"></p>
+            </div>
+            <div class="resumo-venda__acoes">
+              <button id="btn-limpar" class="btn btn--fantasma" type="button">Limpar</button>
+              <button id="btn-registrar" class="btn btn--primario" type="submit">Registrar venda</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ================= CONFERIR ================= -->
+      <section id="painel-conferir" class="painel" role="tabpanel">
+        <div class="cartao">
+          <div class="cartao__cabecalho">
+            <h2>Mapa dos números</h2>
+            <div class="legenda">
+              <span><i class="ponto ponto--livre"></i>Livre</span>
+              <span><i class="ponto ponto--vendido"></i>Vendido</span>
+              <span><i class="ponto ponto--premiado"></i>Sorteado</span>
+            </div>
+          </div>
+          <div id="grade-mapa" class="grade-numeros grade-numeros--mapa"></div>
+          <div class="linha linha--fim mt">
+            <button id="btn-copiar-livres" class="btn btn--secundario" type="button">📋 Copiar números livres</button>
+          </div>
+        </div>
+
+        <div class="cartao">
+          <div class="cartao__cabecalho">
+            <h2>Vendas <span id="contagem-vendas" class="selo">0</span></h2>
+            <input id="campo-busca" class="busca" type="search" placeholder="Buscar por nome, telefone ou número">
+          </div>
+          <div id="lista-vendas" class="lista-vendas"></div>
+        </div>
+      </section>
+
+      <!-- ================= SORTEIO ================= -->
+      <section id="painel-sorteio" class="painel" role="tabpanel" hidden>
+        <div class="sorteio">
+          <div class="cartao cartao--palco">
+            <p class="muted" id="sorteio-rotulo">Próximo prêmio</p>
+            <h2 id="sorteio-premio" class="sorteio__premio">—</h2>
+            <div id="display" class="display" aria-live="polite">
+              <span id="display-numero">???</span>
+            </div>
+            <p id="display-ganhador" class="ganhador">&nbsp;</p>
+            <button id="btn-sortear" class="btn btn--primario btn--grande so-admin" type="button">Sortear</button>
+            <p class="so-publico aviso-ao-vivo">🔴 O sorteio é feito ao vivo pelo administrador. Esta página se atualiza sozinha.</p>
+            <p id="sorteio-info" class="muted pequeno"></p>
+          </div>
+
+          <div class="cartao">
+            <h2>Prêmios</h2>
+            <ol id="lista-premios" class="lista-premios"></ol>
+            <div class="nota">
+              <b>Como o sorteio é justo</b>
+              <ul>
+                <li>Só concorrem números <b>vendidos</b>; um número já sorteado não concorre de novo.</li>
+                <li>O número é escolhido no servidor com gerador aleatório criptográfico e amostragem sem viés.</li>
+                <li>Cada resultado é gravado na aba <b>Sorteios</b> e na <b>Auditoria</b> com data e hora.</li>
+                <li>A animação é apenas visual: o resultado já vem definido do servidor.</li>
+              </ul>
+              <a class="link" href="#" data-ir="auditoria">Ver auditoria e código-fonte →</a>
+            </div>
+            <div class="linha linha--fim so-admin">
+              <button id="btn-reiniciar" class="btn btn--perigo-fantasma" type="button">Reiniciar sorteios</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= AUDITORIA ================= -->
+      <section id="painel-auditoria" class="painel" role="tabpanel" hidden>
+        <div class="cartao">
+          <h2>Código aberto</h2>
+          <p class="muted">Todo o código deste app é público. Qualquer pessoa pode ler como as vendas são registradas e como o sorteio escolhe o número.</p>
+          <div class="linha mt">
+            <a id="link-codigo" class="btn btn--primario" href="#" target="_blank" rel="noopener">Ver código no GitHub ↗</a>
+            <span class="muted pequeno">Versão em uso: <b id="versao-app">—</b></span>
+          </div>
+          <div class="nota mt">
+            <b>O que conferir no código</b>
+            <ul>
+              <li><code>apps-script/Codigo.gs</code> → função <code>sortear</code>: a lista de concorrentes é formada só pelos números vendidos e ainda não sorteados.</li>
+              <li>Função <code>inteiroAleatorio_</code>: número aleatório criptográfico com amostragem por rejeição (todos têm a mesma chance).</li>
+              <li>Depois do 1º sorteio, ninguém consegue vender nem excluir números (<code>registrarVenda</code> e <code>excluirVenda</code>).</li>
+              <li>Só e-mails cadastrados como administrador conseguem vender ou sortear, e cada ação fica registrada com o e-mail de quem fez (<code>exigirAdmin_</code>).</li>
+              <li>Os testes automatizados (pasta <code>testes/</code>) rodam no GitHub a cada alteração, inclusive o teste estatístico de uniformidade.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="cartao">
+          <h2>Histórico do sorteio</h2>
+          <p class="muted pequeno">Todo sorteio e todo reinício ficam registrados aqui com data e hora, e não podem ser escondidos pelo app.</p>
+          <ol id="lista-historico" class="lista-historico"></ol>
+        </div>
+      </section>
+
+      <!-- ================= ADMINISTRADORES (só o dono) ================= -->
+      <section id="painel-admins" class="painel" role="tabpanel" hidden>
+        <div class="cartao">
+          <h2>Administradores</h2>
+          <p class="muted">Administradores podem cadastrar vendas e fazer o sorteio. Só o dono adiciona ou remove administradores.
+            Cada um entra com o próprio e-mail e recebe um código de acesso nele. Quem não está nesta lista só consegue visualizar.</p>
+          <form id="form-admin" class="linha mt" autocomplete="off">
+            <label class="campo campo--largo">
+              <span>E-mail do novo administrador</span>
+              <input id="campo-admin-email" type="email" maxlength="254" required placeholder="pessoa@gmail.com">
+            </label>
+            <button class="btn btn--primario" type="submit">Adicionar</button>
+          </form>
+          <div id="lista-admins" class="lista-vendas mt"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="rodape">
+      <a id="link-rodape" href="#" target="_blank" rel="noopener">Código aberto para auditoria</a>
+      <span>·</span>
+      <span>v<span id="versao-rodape">—</span></span>
+      <span>·</span>
+      <span id="atualizado-em">—</span>
+    </footer>
+  </div>
+
+  <!-- Diálogo de confirmação -->
+  <div id="dialogo" class="dialogo" hidden role="dialog" aria-modal="true" aria-labelledby="dialogo-titulo">
+    <div class="dialogo__caixa">
+      <h2 id="dialogo-titulo">Confirmar</h2>
+      <div id="dialogo-texto" class="dialogo__texto"></div>
+      <input id="dialogo-campo" hidden>
+      <p id="dialogo-erro" class="erro" hidden></p>
+      <div class="linha linha--fim">
+        <button id="dialogo-cancelar" class="btn btn--fantasma" type="button">Cancelar</button>
+        <button id="dialogo-ok" class="btn btn--primario" type="button">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Login do administrador: e-mail → código -->
+  <div id="login" class="dialogo" hidden role="dialog" aria-modal="true" aria-labelledby="login-titulo">
+    <form id="login-form" class="dialogo__caixa" autocomplete="on">
+      <h2 id="login-titulo">Área do administrador</h2>
+      <p id="login-texto" class="dialogo__texto"></p>
+      <div id="login-passo-email">
+        <input id="login-email" type="email" autocomplete="email" maxlength="254" placeholder="seu@email.com">
+      </div>
+      <div id="login-passo-codigo" hidden>
+        <input id="login-codigo" class="campo-codigo" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+        <button type="button" id="login-voltar" class="link link--botao">Usar outro e-mail ou pedir novo código</button>
+      </div>
+      <p id="login-erro" class="erro" hidden></p>
+      <div class="linha linha--fim mt">
+        <button type="button" id="login-cancelar" class="btn btn--fantasma">Cancelar</button>
+        <button type="submit" id="login-ok" class="btn btn--primario">Enviar código</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <?!= incluir('App'); ?>
+</body>
+</html>
